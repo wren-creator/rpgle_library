@@ -82,3 +82,4 @@ def pdds_line(kind="", name="", length="", dtype="", dec="", line="", pos="", ke
     _put(b, 42, str(pos).rjust(3) if pos != "" else "")
     _put(b, 45, keywords)
     return "".join(b).rstrip()
+# @iplxec
