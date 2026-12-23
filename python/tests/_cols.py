@@ -82,3 +82,25 @@ def pdds_line(kind="", name="", length="", dtype="", dec="", line="", pos="", ke
     _put(b, 42, str(pos).rjust(3) if pos != "" else "")
     _put(b, 45, keywords)
     return "".join(b).rstrip()
+
+
+def dspf_line(kind="", name="", length="", dtype="", dec="", usage="", row="", col="", keywords="", ind="") -> str:
+    """One display-file DDS line, dds.py's own column layout: a record
+    format line (kind='R'), a field line (name, with usage/row/col), a
+    constant line (no name, row/col, a quoted keyword), or a record-level
+    keyword line (no name, no row/col -- SFLSIZ, SFLDSP, WINDOW and the
+    rest of a subfile's own keywords all look like this).
+    """
+    b = [" "] * 5 + ["A"]
+    _put(b, 7, ind)
+    _put(b, 17, kind)
+    _put(b, 19, name)
+    _put(b, 30, str(length).rjust(5) if length != "" else "")
+    _put(b, 35, dtype)
+    _put(b, 36, str(dec).rjust(2) if dec != "" else "")
+    _put(b, 38, usage)
+    _put(b, 39, str(row).rjust(3) if row != "" else "")
+    _put(b, 42, str(col).rjust(3) if col != "" else "")
+    _put(b, 45, keywords)
+    return "".join(b).rstrip()
+# @iplxec

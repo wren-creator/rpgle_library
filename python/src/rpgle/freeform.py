@@ -51,7 +51,7 @@ _FOR = re.compile(
 )
 
 _KEYED_OPS = {"chain", "setll", "setgt", "reade", "readpe"}  # key then file
-_FILE_ONLY_OPS = {"read", "readp", "write", "update"}  # file or record format
+_FILE_ONLY_OPS = {"read", "readp", "write", "update", "readc"}  # file or record format
 _OPEN_CLOSE_OPS = {"open", "close"}  # a USROPN file name, nothing else
 _SIMPLE = {"else", "endif", "enddo", "endfor", "select", "other", "endsl", "endsr", "leave", "iter"}
 _UNSUPPORTED = {

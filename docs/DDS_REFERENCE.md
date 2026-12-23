@@ -48,14 +48,39 @@ Columns 7–16 can hold one `N?nn` conditioning pair: an optional `N` (negate) f
 
 Record-level command-key mapping. `CF03(03)` means "when function key 3 is pressed while this format is on the screen, turn on response indicator 03." The parser stores this as `format.keys.F3 = '03'`; the interpreter uses it to map an incoming AID key to the indicator the RPG program tests.
 
+### Supported (Python port only so far): Subfiles (`SFL`/`SFLCTL`) and Windows (`WINDOW`)
+
+`SFL` (no parameter, on a record format's own R line) marks that format as a subfile's one-record-wide detail layout. `SFLCTL(name)` (on another format's own R line, alongside `CFnn`/`CAnn` if it has any) marks that format as the first one's control record, naming it. A standalone line after a format's `R` line — blank name, blank line/position columns, which is what tells it apart from a constant line — carries one more subfile keyword, optionally indicator-conditioned the same way a field line is:
+
+```
+     A          R SFLREC                    SFL
+     A            NAME          10A  O  1  3
+     A            AMT            7  2O  1 20
+     A            RRN            4S 0O  1 30
+     A                                       SFLRCDNBR
+     A          R SFLCTL                     SFLCTL(SFLREC) CF03(03)
+     A                                       SFLSIZ(0010)
+     A                                       SFLPAG(0005)
+     A  41                                   SFLDSP
+     A  42                                   SFLDSPCTL
+     A  N42                                  SFLCLR
+     A                                       SFLEND
+```
+
+`SFLSIZ(nn)`/`SFLPAG(nn)` are plain numbers. A field carrying `SFLRCDNBR` (any type; conventionally hidden, though this parser doesn't yet track `H` usage specially) is where a written record's relative record number lands back. See [`LANGUAGE.md`](./LANGUAGE.md)'s "Subfiles" section for the runtime side (`WRITE`/`CHAIN`/`UPDATE`/`READC`, paging, `%EOF`/`%FOUND`).
+
+**Simplification, not real IBM i behavior:** `SFLDSP`, `SFLDSPCTL`, `SFLCLR` and `SFLEND` default to always-on when the keyword is absent from the format entirely, rather than always-off the way a real system requires. Teaching content that doesn't need to gate one of these can just leave it off the DDS, rather than flipping an indicator on before every screen for no lesson reason.
+
+`WINDOW(row col rows cols)` (on a format's own R line) marks it as an overlay: `row`/`col` are the window's own top-left corner, `rows`/`cols` its size, and every field/constant on that format is DDS-positioned relative to the window's own top-left (1-based), not the screen's. The interpreter resolves that to absolute screen positions before handing anything to a caller; drawing the border itself is a host concern, out of scope here the same as any other 5250 presentation detail.
+
+Not supported: dynamic/expandable subfiles (this library always loads every record up front; a host paginates what's already loaded rather than the program being asked for more mid-scroll), multi-line (`SFLLIN`) subfile records, `SFLNXTCHG`, `SFLROLVAL`, folding (`SFLFOLD`), a subfile sized by a variable rather than a literal `SFLSIZ`/`SFLPAG`, and (same as everywhere else in this file) OR'd or multi-line indicator conditions on a subfile keyword line.
+
 ### Explicitly NOT Supported
 
 | Feature | Why not (yet) |
 |---|---|
 | OR'd indicator conditions (multiple groups on one line) | Not needed by the example content; the single-`N?nn`-per-line parser is simpler and covers everything shipped so far. |
 | Multi-line ANDed indicator conditions | Same reasoning — no shipped content needs it. |
-| Subfiles (`SFL`/`SFLCTL`) | A genuinely large feature (separate record formats, page/relative-record-number keywords, `SFLDSP`/`SFLCLR`/`SFLEND` protocol) — out of scope until something actually needs list-style screens. |
-| Windows (`WINDOW` keyword) | Out of scope — no shipped content uses overlapping windows. |
 | Keyword continuation lines (`+`/`-` continuation) | Out of scope — all shipped keyword areas fit on one line. |
 | Other display keywords (`DSPATR`, `EDTCDE`, `COLOR`, etc.) | Not parsed at all currently — a field's presentation attributes beyond position/length/type aren't tracked. |
 
