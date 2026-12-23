@@ -48,7 +48,7 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Callable, Generator, Optional
 
-from .dds import DDS, Format
+from .dds import DDS, Format, WindowSpec, indicators_ok
 from .errors import RpgleError
 from .fileops import FILE_OPS, FileRuntime
 from .database import Database
@@ -736,6 +736,39 @@ class RenderResult:
     cursor: Cursor
 
 
+def _typed_subfile_row(fmt: Format, raw: dict[str, str]) -> dict[str, Any]:
+    """What the host sends back for one subfile row after Enter --
+    plain typed text, same as Resume.values for an ordinary field --
+    converted the same way _store() would for each field: truncated
+    (not rounded) to its decimals, or padded/truncated to its length.
+    """
+    out: dict[str, Any] = {}
+    for f in fmt.fields:
+        if f.kind != "field" or f.name not in raw:
+            continue
+        if f.dtype == "A":
+            out[f.name] = pad_end_trunc(as_string(raw[f.name]), f.length)
+            continue
+        text = str(raw[f.name]).strip() or "0"
+        factor = 10 ** (f.dec or 0)
+        out[f.name] = math.trunc(as_float(text) * factor) / factor
+    return out
+
+
+def _record_as_vars(fmt: Format, record: dict[str, Any]) -> dict[str, Var]:
+    """A subfile record's stored field values, wrapped as Vars so
+    render_format can draw them exactly like a program's own variables.
+    """
+    out: dict[str, Var] = {}
+    for f in fmt.fields:
+        if f.kind != "field":
+            continue
+        vtype = "A" if f.dtype == "A" else "N"
+        default = "" if vtype == "A" else 0.0
+        out[f.name.lower()] = Var(type=vtype, length=f.length, dec=f.dec or 0, value=record.get(f.name, default))
+    return out
+
+
 def render_format(fmt: Format, variables: dict[str, Var], indicators: dict[str, bool]) -> RenderResult:
     """Renders a DDS record format against the current
     variable/indicator state. input_map maps each input field's screen
@@ -748,11 +781,7 @@ def render_format(fmt: Format, variables: dict[str, Var], indicators: dict[str, 
     cursor: Optional[Cursor] = None
 
     def condition_ok(conds) -> bool:
-        for c in conds:
-            on = bool(indicators.get(c.num, False))
-            if c.not_ if on else not on:
-                return False
-        return True
+        return indicators_ok(conds, lambda num: bool(indicators.get(num, False)))
 
     for f in fmt.fields:
         if not condition_ok(f.indicators):
@@ -775,6 +804,35 @@ def render_format(fmt: Format, variables: dict[str, Var], indicators: dict[str, 
 
 
 @dataclass
+class SubfileRow:
+    """One subfile record, rendered. fields use the SFL format's own
+    literal (unshifted) row/col -- a template, not a screen position --
+    since only the host knows how many rows fit and which page is
+    showing; see SubfileScreen.input_map for mapping typed input back.
+    """
+
+    rrn: int
+    fields: list[RenderedField]
+
+
+@dataclass
+class SubfileScreen:
+    """A subfile's current contents, for a SFLCTL format's EXFMT. Every
+    loaded record is included, in RRN order, not just one page's worth
+    -- a host paginates locally against page_size, the same as a real
+    5250 scrolls what it already has without asking the program, which
+    is what Silverlake's own simulated subfiles model (no mid-scroll
+    round trip to ask the program for more).
+    """
+
+    detail_format: str
+    rows: list[SubfileRow]
+    page_size: int
+    input_map: dict[int, str]  # one record's own relative row -> input field name
+    show_more: bool  # SFLEND's condition: whether the host should ever draw a +/Bottom indicator
+
+
+@dataclass
 class ScreenData:
     """What the interpreter sends when the program hits EXFMT --
     equivalent to the JS generator's yielded value.
@@ -788,6 +846,11 @@ class ScreenData:
     # Names of the input fields that hold numbers, so a front end can refuse
     # letters as they are typed (a 5250 never lets you type them).
     numeric_fields: frozenset = frozenset()
+    subfile: Optional[SubfileScreen] = None
+    # Set when this format carries a WINDOW keyword: the host draws a border
+    # at this row/col/rows/cols and leaves whatever was on screen before it
+    # in place outside that rectangle, rather than clearing to blank first.
+    window: Optional[WindowSpec] = None
 
 
 @dataclass
@@ -799,6 +862,11 @@ class Resume:
 
     key: str
     values: dict[str, str] = field(default_factory=dict)
+    # Every subfile row the host showed and let the operator type into,
+    # by RRN, current field values (not just changed ones -- the runtime
+    # does its own comparison against what it held, the same way a real
+    # subfile's buffer is updated by the display before READC ever runs).
+    subfile_rows: dict[int, dict[str, str]] = field(default_factory=dict)
 
 
 def run_program(
@@ -1250,17 +1318,58 @@ class _Runtime:
                 fmt = next((f for n, f in dds.formats.items() if n.upper() == instr.format.upper()), None)
                 if fmt is None:
                     raise RpgleError(f"Unknown DDS record format: {instr.format}")
-                rendered = render_format(fmt, variables, indicators)
+
+                def _on(num: str) -> bool:
+                    return bool(indicators.get(num, False))
+
+                show_ctl = not fmt.sflctl_of or indicators_ok(fmt.sfldspctl, _on)
+                rendered = (
+                    render_format(fmt, variables, indicators)
+                    if show_ctl
+                    else RenderResult(fields=[], input_map={}, cursor=Cursor(row=0, col=0))
+                )
+
+                subfile_screen = None
+                if fmt.sflctl_of and indicators_ok(fmt.sfldsp, _on):
+                    found = files.subfile_for(fmt.name)
+                    if found is not None:
+                        sf, sfl_fmt = found
+                        template = render_format(sfl_fmt, _record_as_vars(sfl_fmt, {}), indicators)
+                        subfile_screen = SubfileScreen(
+                            detail_format=sfl_fmt.name,
+                            rows=[
+                                SubfileRow(
+                                    rrn=rrn,
+                                    fields=render_format(sfl_fmt, _record_as_vars(sfl_fmt, record), indicators).fields,
+                                )
+                                for rrn, record in sf.rows_in_order()
+                            ],
+                            page_size=fmt.sflpag or len(sf.records) or 1,
+                            input_map=template.input_map,
+                            show_more=indicators_ok(fmt.sflend, _on),
+                        )
+
+                fields, cursor, input_map = rendered.fields, rendered.cursor, rendered.input_map
+                if fmt.window is not None:
+                    dr, dc = fmt.window.row - 1, fmt.window.col - 1
+                    fields = [
+                        RenderedField(row=f.row + dr, col=f.col + dc, text=f.text, input=f.input, length=f.length)
+                        for f in fields
+                    ]
+                    cursor = Cursor(row=cursor.row + dr, col=cursor.col + dc)
+                    input_map = {row + dr: name for row, name in input_map.items()}
 
                 resume = yield ScreenData(
                     format_name=fmt.name,
-                    fields=rendered.fields,
-                    cursor=rendered.cursor,
+                    fields=fields,
+                    cursor=cursor,
                     keys=fmt.keys,
-                    input_map=rendered.input_map,
+                    input_map=input_map,
                     numeric_fields=frozenset(
                         n for n in rendered.input_map.values() if getattr(variables.get(n), "type", "") == "N"
                     ),
+                    subfile=subfile_screen,
+                    window=fmt.window,
                 )
 
                 # Response indicators reset before applying this read's key,
@@ -1274,6 +1383,10 @@ class _Runtime:
                 ind_for_key = fmt.keys.get(resume.key) if resume else None
                 if ind_for_key:
                     indicators[ind_for_key] = True
+
+                if subfile_screen is not None and resume is not None and resume.subfile_rows:
+                    typed_rows = {rrn: _typed_subfile_row(sfl_fmt, raw) for rrn, raw in resume.subfile_rows.items()}
+                    sf.mark_changed(typed_rows)
 
                 for field_name in rendered.input_map.values():
                     if resume and resume.values and field_name in resume.values:
@@ -1379,7 +1492,7 @@ def _new_instance(loaded: LoadedProgram, calls: _Calls) -> _Instance:
         indicators: dict[str, bool] = {}
         compiled = compile_program(prog.statements)
         files = FileRuntime(prog, calls.db, loaded.pfs, compiled.klists, spool=calls.spool, prtfs=prtfs,
-                             open_hook=calls.open_hook)
+                             open_hook=calls.open_hook, dds=loaded.dds)
         rt = _Runtime(
             prog, loaded.dds, loaded.pfs, variables, indicators, files, compile_procs(prog.procs),
             calls=calls, directory=loaded.path.parent,
@@ -1417,7 +1530,7 @@ def _run_program(
     indicators: dict[str, bool] = {}
     compiled = compile_program(prog.statements)
     calls = _Calls(loader, db, spool, max_steps, system_programs, open_hook)  # first: its stack is there when the files open
-    files = FileRuntime(prog, db, pfs, compiled.klists, spool=spool, prtfs=prtfs, open_hook=open_hook)
+    files = FileRuntime(prog, db, pfs, compiled.klists, spool=spool, prtfs=prtfs, open_hook=open_hook, dds=dds)
     rt = _Runtime(
         prog, dds, pfs, variables, indicators, files, compile_procs(prog.procs),
         calls=calls, directory=loader.dirs[0] if loader is not None and loader.dirs else None,

@@ -82,6 +82,7 @@ Either way, the shape is the same plain data — no terminal protocol is involve
 | `RETURN` | Ends the program (or the procedure, in free-form) | `RETURN` |
 | `ELSEIF` / `DOU` / `FOR` / `ITER` / `ENDFOR` | Free-form control flow, also reachable as fixed-form opcodes except `FOR`, which is free-form only | `FOR i = 1 TO 10` |
 | `CHAIN` `SETLL` `SETGT` `READ` `READE` `READP` `READPE` `WRITE` `UPDATE` `DELETE` | DISK file access (all ports) and printing (Python port), see "DISK Files" and "Printer Files" | `custno CHAIN CUSTMAST 71` |
+| `READC` | Reads the next subfile record the operator changed (Python port only), see "Subfiles" | `READC SFLREC` |
 | `KLIST` / `KFLD` | Names a composite key; `KFLD`'s field goes in the result column | `ORDK KLIST` |
 | `CALL` / `PARM` / `PLIST` | Calls another program, see "Calling Other Programs" | `CALL 'CUSTLOOKUP'` |
 | `CALLP` | Free-form procedure and program calls | `callp total(a : b)` |
@@ -404,7 +405,24 @@ The position is held as a key, not a database cursor, so deleting or updating re
 
 ### Not supported
 
-`DESCEND` keys, more than one record format per file, `READC`, `%ERROR`, `PREFIX`/`RENAME`, program-described files, `*PSSR`. The F-spec type (`I`/`U`/`O`) is read but not enforced. Decimal fields are shown with an explicit decimal point (one column wider than a real 5250 would draw them) so a value survives being typed back in. (Record locking, `CLOSE`/`OPEN`/`USROPN`, and join/select-omit logical files are supported in the Python port; see the Changelog.)
+`DESCEND` keys, more than one record format per file, `%ERROR`, `PREFIX`/`RENAME`, program-described files, `*PSSR`. The F-spec type (`I`/`U`/`O`) is read but not enforced. Decimal fields are shown with an explicit decimal point (one column wider than a real 5250 would draw them) so a value survives being typed back in. (Record locking, `CLOSE`/`OPEN`/`USROPN`, and join/select-omit logical files are supported in the Python port; see the Changelog. `READC` is supported, but only against a subfile, not a DISK file -- see "Subfiles" below.)
+
+## Subfiles
+
+*Python port only so far.* A subfile is a DDS display-file record format marked `SFL` (one record's worth of fields, repeated down the screen) paired with a second format marked `SFLCTL(name)` naming it (the control record: headers, command keys, and the keywords that govern the subfile itself). See [`DDS_REFERENCE.md`](./DDS_REFERENCE.md) for the exact keyword set and column layout.
+
+- **`WRITE`** to the `SFLCTL` format clears the buffer, if `SFLCLR`'s condition is on (unconditional if the keyword carries no indicator). `WRITE` to the `SFL` format appends the program's current field values as one more record, in order, with its own relative record number (RRN) starting at 1 and never reused. A field carrying the `SFLRCDNBR` keyword gets that RRN assigned back into it.
+- **`EXFMT`** on the `SFLCTL` format renders the control record's own fields (unless `SFLDSPCTL`'s condition is off) and every buffered record (unless `SFLDSP`'s condition is off), in RRN order. `ScreenData.subfile` carries the lot — every loaded row, not just one page — since this library's model is "load everything up front, the host paginates against `page_size` (`SFLPAG`) locally," the same as a real 5250 scrolls what it already has without a round trip to the program. `SubfileScreen.input_map` is one record's own relative row -> field name; the host adds its own row offset per page position to turn that into an absolute screen row.
+- **`CHAIN rrn SFLREC`** reads one record by its relative record number (a plain number or expression, not a `KLIST`); **`UPDATE`** writes the program's current fields back to whichever record `CHAIN` or `READC` last positioned on. **`READC SFLREC`** reads the next record the operator's own typing changed since the last `EXFMT`, oldest RRN first, `%EOF` once there are none left -- the host reports every row it displayed and let the operator type into (`Resume.subfile_rows`, keyed by RRN) on the next `EXFMT`'s `Resume`, and the runtime does its own comparison against what it's holding, updating the buffer immediately either way (a real subfile's own buffer is updated by the display before the program ever sees it; `READC` only says which ones to look at).
+- `%EOF(SFLREC)` and `%FOUND(SFLREC)` read a subfile's own state the same way they do a DISK file's.
+
+**Simplification, not real IBM i behavior** (see `DDS_REFERENCE.md`): `SFLDSP`, `SFLDSPCTL`, `SFLCLR` and `SFLEND` default to always-on when the keyword is simply absent from the DDS, rather than always-off. A real system requires `SFLDSP` before anything ever shows.
+
+**Not supported:** dynamic/expandable subfiles (asking the program for more once the operator scrolls past what was loaded -- this library always loads everything up front instead), multi-line (`SFLLIN`) subfile records, `SFLNXTCHG`, `SFLROLVAL`, folding (`SFLFOLD`), and a subfile sized or paged by a variable rather than a literal `SFLSIZ`/`SFLPAG`.
+
+## Windows
+
+*Python port only so far.* A record format carrying `WINDOW(row col rows cols)` is overlaid, not cleared to: `ScreenData.window` carries the rectangle, and every field/constant on that format is already shifted from its DDS-relative position (1-based, relative to the window's own top-left corner, same as real DDS) to an absolute screen row/col, so a host just draws them where it's told and leaves whatever was behind the rectangle alone outside it. Drawing the border itself (and un-drawing the window afterward) is left to the host, the same way every other piece of 5250 presentation is -- this library hands over positions and text, not a terminal protocol.
 
 ## Indicators
 

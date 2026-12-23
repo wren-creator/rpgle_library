@@ -23,7 +23,7 @@ The smallest use, a program with screens and no files:
 """
 
 from .database import Database, FileHandle
-from .dds import DDS, Field, Format, IndicatorCond, parse_dds
+from .dds import DDS, Field, Format, IndicatorCond, WindowSpec, indicators_ok, parse_dds
 from .errors import RpgleError
 from .expr import ArrayVar, Context, Var, as_bool, as_float, as_string, eval_expr, split_assignment
 from .interpreter import (
@@ -34,11 +34,14 @@ from .interpreter import (
     RenderResult,
     Resume,
     ScreenData,
+    SubfileRow,
+    SubfileScreen,
     build_vars,
     compile_program,
     render_format,
     run_program,
 )
+from .subfile import Subfile
 from .include import expand_includes
 from .lf import JoinedFile, LogicalFile, find_pfile, find_pfiles, parse_lf
 from .loader import CallError, LoadedProgram, ProgramLoader, load_pfs
@@ -53,6 +56,8 @@ __all__ = [
     "Format",
     "Field",
     "IndicatorCond",
+    "WindowSpec",
+    "indicators_ok",
     "parse_dds",
     # rpgle.py
     "Program",
@@ -105,6 +110,10 @@ __all__ = [
     "RenderResult",
     "ScreenData",
     "Resume",
+    "SubfileRow",
+    "SubfileScreen",
+    # subfile.py
+    "Subfile",
     # errors.py
     "RpgleError",
 ]

@@ -29,6 +29,7 @@ from __future__ import annotations
 from typing import Any, Callable, Optional
 
 from .database import Database, FileHandle
+from .dds import DDS, Format, indicators_ok
 from .errors import RpgleError
 from .expr import split_top
 from .lf import LogicalFile
@@ -36,9 +37,10 @@ from .pf import PhysicalFile
 from .prtf import PrintFile
 from .rpgle import Program
 from .spool import PrinterFile, Spool
+from .subfile import Subfile
 
 FILE_OPS = frozenset(
-    {"CHAIN", "SETLL", "SETGT", "READ", "READE", "READP", "READPE", "WRITE", "UPDATE", "DELETE"}
+    {"CHAIN", "SETLL", "SETGT", "READ", "READE", "READP", "READPE", "WRITE", "UPDATE", "DELETE", "READC"}
 )
 
 
@@ -73,6 +75,7 @@ class FileRuntime:
         spool: Optional[Spool] = None,
         prtfs: Optional[dict[str, PrintFile]] = None,
         open_hook: Optional[Callable[[str, str], "PhysicalFile | LogicalFile"]] = None,
+        dds: Optional[DDS] = None,
     ):
         self._klists = klists
         self._printers: dict[str, PrinterFile] = {}
@@ -83,6 +86,22 @@ class FileRuntime:
         self._last: Optional[FileHandle] = None
         self._db = db
         self._open_hook = open_hook
+
+        # Subfiles: keyed by the SFL (detail) format's own name. A SFLCTL
+        # format's name maps to its SFL format's name, so WRITE/EXFMT
+        # against either one finds the same buffer.
+        self._subfiles: dict[str, Subfile] = {}
+        self._sfl_format: dict[str, Format] = {}
+        self._sflctl_of: dict[str, str] = {}  # SFLCTL format name -> its SFL format name
+        self._sflctl_format: dict[str, Format] = {}
+        for fmt_name, fmt in (dds.formats if dds is not None else {}).items():
+            up = fmt_name.upper()
+            if fmt.is_sfl:
+                self._subfiles[up] = Subfile()
+                self._sfl_format[up] = fmt
+            if fmt.sflctl_of:
+                self._sflctl_of[up] = fmt.sflctl_of.upper()
+                self._sflctl_format[up] = fmt
         # USROPN files: declared (their format is already known, for variables and
         # %by-format lookups) but not opened until an OPEN statement runs. Mode is
         # the F-spec's own I/O/U/C, carried here so OPEN knows what to ask for.
@@ -203,6 +222,19 @@ class FileRuntime:
             self._print(instr, printer_name, target, variables, assign, prefix, is_on)
             return
 
+        if target in self._subfiles or target in self._sflctl_of:
+            hi = lo = eq = False
+            try:
+                hi, eq = self._subfile_exec(instr, target, variables, assign, prefix, evaluate, is_on)
+            except RpgleError:
+                if not instr.ind_lo:
+                    raise
+                hi, lo, eq = False, True, False
+            for ind, on in ((instr.ind_hi, hi), (instr.ind_lo, lo), (instr.ind_eq, eq)):
+                if ind:
+                    set_ind(ind, on)
+            return
+
         h = self._resolve(instr.factor2)
         self._last = h
         hi = lo = eq = False  # what each indicator column will be set to
@@ -252,6 +284,73 @@ class FileRuntime:
         for ind, on in ((instr.ind_hi, hi), (instr.ind_lo, lo), (instr.ind_eq, eq)):
             if ind:
                 set_ind(ind, on)
+
+    def subfile_for(self, name: str) -> Optional[tuple[Subfile, Format]]:
+        """The buffer and detail-record format for a SFLCTL or SFL format
+        name, or None if name is neither."""
+        up = name.upper()
+        up = self._sflctl_of.get(up, up)
+        if up in self._subfiles:
+            return self._subfiles[up], self._sfl_format[up]
+        return None
+
+    def apply_subfile_rows(self, sfl_name: str, rows: dict[int, dict[str, Any]]) -> None:
+        """What a Resume's subfile_rows reports the operator typed, fed
+        back into the buffer (see Subfile.mark_changed)."""
+        self._subfiles[sfl_name.upper()].mark_changed(rows)
+
+    def _subfile_exec(self, instr, target: str, variables: dict, assign, prefix: str, evaluate, is_on) -> tuple[bool, bool]:
+        """WRITE, UPDATE, CHAIN and READC against a subfile. Returns (hi, eq):
+        hi is CHAIN's own not-found, eq is READC's own end-of-data -- the
+        same meaning those indicators already carry for a keyed DISK file.
+        """
+        op = instr.op
+        is_on = is_on or (lambda num: False)
+
+        if target in self._sflctl_of:
+            if op != "WRITE":
+                raise RpgleError(f"{target} is a subfile control format: only WRITE works on it directly, not {op}")
+            sf = self._subfiles[self._sflctl_of[target]]
+            if indicators_ok(self._sflctl_format[target].sflclr, is_on):
+                sf.clear()
+            return False, False
+
+        sf = self._subfiles[target]
+        fmt = self._sfl_format[target]
+        if op == "WRITE":
+            record = {f.name: self._value(variables, prefix + f.name) for f in fmt.fields if f.kind == "field"}
+            rrn = sf.write(record)
+            for f in fmt.fields:
+                if f.kind == "field" and f.sflrcdnbr:
+                    assign(prefix + f.name, float(rrn))
+            return False, False
+        if op == "UPDATE":
+            record = {f.name: self._value(variables, prefix + f.name) for f in fmt.fields if f.kind == "field"}
+            if not sf.update(record):
+                raise RpgleError(f"UPDATE to {target}: no subfile record is positioned (CHAIN or READC first)")
+            return False, False
+        if op == "CHAIN":
+            rrn = self._subfile_rrn(instr, evaluate)
+            rec = sf.chain(rrn)
+            if rec:
+                self._load(rec, assign, prefix)
+            return rec is None, False
+        if op == "READC":
+            got = sf.readc()
+            if got is None:
+                return False, True
+            self._load(got[1], assign, prefix)
+            return False, False
+        raise RpgleError(f"{op} is not supported on a subfile; only WRITE, UPDATE, CHAIN and READC are")
+
+    def _subfile_rrn(self, instr, evaluate: Callable[[str], Any]) -> int:
+        key = self._need_key(instr, evaluate)
+        if len(key) != 1:
+            raise RpgleError(f"{instr.op} on a subfile needs exactly one key: the relative record number")
+        try:
+            return int(key[0])
+        except (TypeError, ValueError):
+            raise RpgleError(f"{instr.op} on a subfile needs a numeric relative record number, got {key[0]!r}")
 
     def _print(self, instr, printer_name: str, target: str, variables: dict, assign, prefix: str, is_on) -> None:
         printer = self._printers[printer_name]
@@ -311,6 +410,10 @@ class FileRuntime:
     def status(self, kind: str, name: Optional[str]) -> bool:
         """%EOF / %FOUND / %EQUAL. kind is 'eof', 'found' or 'equal'."""
         if name:
+            up = name.upper()
+            sfl_name = self._sflctl_of.get(up, up)
+            if sfl_name in self._subfiles:
+                return bool(getattr(self._subfiles[sfl_name], kind))
             h = self._resolve(name)
         elif self._last is not None:
             h = self._last
