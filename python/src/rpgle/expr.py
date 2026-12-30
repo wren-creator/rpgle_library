@@ -43,11 +43,26 @@ from __future__ import annotations
 
 import math
 import re
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP, getcontext, localcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from .errors import RpgleError
+
+# Packed/zoned/bindec fields (and any numeric field without an explicit
+# int/uns/float type) are held as Decimal, not float, so RPG's exact
+# fixed-point decimal math never passes through a binary float -- that's
+# what silently lost a cent on ordinary assignments like `p = 19.99` to a
+# packed(9:2) field (19.99 * 100 in float64 is 1998.9999999999998, so a
+# plain trunc-and-divide chopped it to 19.98). (Reported by John Hirst.)
+#
+# 34 significant digits is IEEE 754 decimal128's precision: generous for
+# ordinary money math, but not so wide that a non-terminating division
+# with no destination field (%CHAR(1/3), say, with no packed variable in
+# sight) prints an absurd wall of digits. %DEC's up-to-63-decimal-position
+# promise needs more than that in the rare case it's asked for; see
+# _bif_dec, which opens its own wider context just for that.
+getcontext().prec = 34
 
 _IN_NUM_RE = re.compile(r"^\*IN(\d\d|O[A-GV])$")  # *IN03, and the overflow indicators *INOA-*INOG, *INOV
 
@@ -55,7 +70,7 @@ _IN_NUM_RE = re.compile(r"^\*IN(\d\d|O[A-GV])$")  # *IN03, and the overflow indi
 def _kind(v: Any) -> str:
     if isinstance(v, bool):
         return "B"
-    if isinstance(v, (int, float)):
+    if isinstance(v, (int, float, Decimal)):
         return "N"
     if isinstance(v, str):
         return "S"
@@ -68,7 +83,7 @@ def as_bool(v: Any) -> bool:
     """
     if isinstance(v, bool):
         return v
-    if isinstance(v, (int, float)):
+    if isinstance(v, (int, float, Decimal)):
         return v != 0
     if isinstance(v, str):
         return v != ""
@@ -86,7 +101,7 @@ def as_float(v: Any) -> float:
     """Coerces a value to a number for arithmetic. Text that isn't a number is NaN."""
     if isinstance(v, bool):
         return 1.0 if v else 0.0
-    if isinstance(v, (int, float)):
+    if isinstance(v, (int, float, Decimal)):
         return float(v)
     if isinstance(v, str):
         t = v.strip()
@@ -94,7 +109,35 @@ def as_float(v: Any) -> float:
     return 0.0
 
 
-def _format_number_for_string(n: float) -> str:
+def as_decimal(v: Any) -> Decimal:
+    """Coerces a value to an exact Decimal, the way a packed/zoned field
+    holds it: a float goes through repr() first, which is the shortest
+    decimal text that round-trips to that exact float -- i.e. the digits
+    someone actually typed (`as_decimal(19.99)` is `Decimal('19.99')`, not
+    a binary-float smear like 19.990000000000002). Unparseable text comes
+    back as Decimal('NaN'), mirroring as_float's math.nan for the same case.
+    """
+    if isinstance(v, Decimal):
+        return v
+    if isinstance(v, bool):
+        return Decimal(1 if v else 0)
+    if isinstance(v, int):
+        return Decimal(v)
+    if isinstance(v, float):
+        if math.isnan(v) or math.isinf(v):
+            return Decimal("NaN")
+        return Decimal(repr(v))
+    if isinstance(v, str):
+        t = v.strip()
+        return Decimal(t) if _NUMBER_TEXT.match(t) else Decimal("NaN")
+    return Decimal(0)
+
+
+def _format_number_for_string(n: Any) -> str:
+    if isinstance(n, Decimal):
+        if n.is_nan() or n.is_infinite():
+            raise RpgleError("That value is not a number, so it can't be turned into text")
+        return format(n, "f")  # keeps the exact decimal positions a packed/zoned field carries
     if math.isnan(n) or math.isinf(n):
         raise RpgleError("That value is not a number, so it can't be turned into text")
     if n == math.trunc(n):
@@ -111,7 +154,7 @@ def as_string(v: Any) -> str:
         return v
     if isinstance(v, bool):
         return "true" if v else "false"
-    if isinstance(v, (int, float)):
+    if isinstance(v, (int, float, Decimal)):
         return _format_number_for_string(v)
     return ""
 
@@ -127,6 +170,8 @@ def _values_equal(a: Any, b: Any) -> bool:
 def _value_less(a: Any, b: Any) -> bool:
     if isinstance(a, str) and isinstance(b, str):
         return a.rstrip() < b.rstrip()
+    if (isinstance(a, Decimal) or isinstance(b, Decimal)) and not isinstance(a, str) and not isinstance(b, str):
+        return a < b  # exact: Decimal compares correctly against int/float/bool without rounding either side
     return as_float(a) < as_float(b)
 
 
@@ -218,7 +263,12 @@ def _tokenize(src: str) -> list[_Token]:
             while j < n and (src[j].isdigit() or src[j] == "."):
                 s.append(src[j])
                 j += 1
-            tokens.append(_Token("number", float("".join(s))))
+            # Decimal straight from the source digits, not float: a literal
+            # like 0.29 needs to be exact from the start, not just at the
+            # point it's finally stored, or `0.29 * 100` (no variable
+            # involved at all, so there's nothing for _store to recover
+            # exactness from) stays truncated to 28.99.
+            tokens.append(_Token("number", Decimal("".join(s))))
             i = j
             continue
         if c == "*" and i + 1 < n and src[i + 1].isalpha():
@@ -285,11 +335,18 @@ def _arity(name: str, args: list, lo: int, hi: Optional[int] = None) -> None:
         raise RpgleError(f"{name} takes {want} argument(s), got {len(args)}")
 
 
-def _num(name: str, v: Any) -> float:
-    n = as_float(v)
-    if isinstance(v, str) and math.isnan(n):
-        raise RpgleError(f"{name}: {v!r} is not a number")
-    return n
+def _num(name: str, v: Any) -> Any:
+    """A number for a BIF argument. A Decimal passes through exactly; text
+    is parsed to an exact Decimal too (that's the whole point of %DEC on
+    character data), not routed through a binary float first."""
+    if isinstance(v, Decimal):
+        return v
+    if isinstance(v, str):
+        d = as_decimal(v)
+        if d.is_nan():
+            raise RpgleError(f"{name}: {v!r} is not a number")
+        return d
+    return as_float(v)
 
 
 def _whole(name: str, v: Any) -> int:
@@ -301,17 +358,53 @@ def _whole(name: str, v: Any) -> int:
     return int(n)
 
 
-def _trunc(n: float, dec: int) -> float:
+def _upgrade(a: Any, b: Any) -> Optional[tuple]:
+    """If either operand is an exact Decimal, coerces both to Decimal so
+    the arithmetic never passes through a binary float -- that's what lost
+    a cent on cases like 0.29 * 100 (0.29 as float64 is already a hair
+    under exact 0.29, so the multiply legitimately rounds to
+    28.999999999999996; no amount of rounding *after* the fact recovers
+    it). Returns None when neither operand is Decimal, so plain float
+    arithmetic proceeds exactly as before for int/uns/float-typed values.
+    """
+    if isinstance(a, Decimal) or isinstance(b, Decimal):
+        return as_decimal(a), as_decimal(b)
+    return None
+
+
+def _trunc(n: Any, dec: int) -> Any:
+    if isinstance(n, Decimal):
+        return n.quantize(Decimal(1).scaleb(-dec), rounding=ROUND_DOWN)
     f = 10**dec
     return math.trunc(n * f) / f
 
 
-def _half_adjust(n: float, dec: int) -> float:
+def _half_adjust(n: Any, dec: int) -> Any:
+    if isinstance(n, Decimal):
+        return n.quantize(Decimal(1).scaleb(-dec), rounding=ROUND_HALF_UP)
     f = 10**dec
     return math.copysign(math.floor(abs(n) * f + 0.5), n) / f
 
 
+def _strip_leading_zero(text: str) -> str:
+    """RPG's %CHAR drops the leading zero before the decimal point when the
+    whole part is zero: "0.00" -> ".00", "-0.01" -> "-.01"."""
+    if text.startswith("0."):
+        return text[1:]
+    if text.startswith("-0."):
+        return "-" + text[2:]
+    return text
+
+
 def _bif_char(name, args, var):
+    """The leading-zero drop ("0.00" -> ".00") is a field's %CHAR
+    convention, not a property of Decimal values in general -- a literal
+    like 0.0000001 is exact Decimal now too (so arithmetic on it never
+    loses a digit), but %CHAR(0.0000001) must still read "0.0000001", not
+    ".0000001". So the drop only fires when there's an actual field
+    (var.dec) behind the value, same as the decimal-places formatting
+    itself.
+    """
     _arity(name, args, 1)
     v = args[0]
     if isinstance(v, str):
@@ -319,16 +412,27 @@ def _bif_char(name, args, var):
     if isinstance(v, bool):
         return "1" if v else "0"
     if var is not None and var.type == "N" and var.dec:
-        return f"{float(v):.{var.dec}f}"
-    return _format_number_for_string(float(v))
+        text = format(v, "f") if isinstance(v, Decimal) else f"{float(v):.{var.dec}f}"
+        return _strip_leading_zero(text)
+    return _format_number_for_string(v)
 
 
 def _bif_dec(name, args, var, half=False):
     _arity(name, args, 3)
-    n, dec = _num(name, args[0]), _whole(name, args[2])
+    # %DEC's whole job is "give me an exact decimal value" -- so its first
+    # argument always goes through as_decimal, even a plain float/int
+    # literal, instead of _num's narrower Decimal-or-string-only upgrade.
+    n, dec = as_decimal(args[0]), _whole(name, args[2])
+    if n.is_nan() or n.is_infinite():
+        raise RpgleError(f"{name}: {args[0]!r} is not a number")
     if not 0 <= dec <= 63:
         raise RpgleError(f"{name}: decimal positions must be 0 to 63, got {dec}")
-    return _half_adjust(n, dec) if half else _trunc(n, dec)
+    with localcontext() as ctx:
+        # The shared context (34 digits) is sized for ordinary arithmetic;
+        # %DEC's own contract can ask for up to 63 decimal positions, wider
+        # than that, so it gets its own headroom just for this quantize.
+        ctx.prec = max(ctx.prec, dec + 40)
+        return _half_adjust(n, dec) if half else _trunc(n, dec)
 
 
 def _bif_int(name, args, var, half=False):
@@ -340,6 +444,9 @@ def _bif_int(name, args, var, half=False):
 def _bif_rem(name, args, var):
     _arity(name, args, 2)
     a, b = _num(name, args[0]), _num(name, args[1])
+    up = _upgrade(a, b)
+    if up:
+        a, b = up
     if b == 0:
         raise RpgleError(f"{name}: division by zero")
     return a - math.trunc(a / b) * b
@@ -348,6 +455,9 @@ def _bif_rem(name, args, var):
 def _bif_div(name, args, var):
     _arity(name, args, 2)
     a, b = _num(name, args[0]), _num(name, args[1])
+    up = _upgrade(a, b)
+    if up:
+        a, b = up
     if b == 0:
         raise RpgleError(f"{name}: division by zero")
     return float(math.trunc(a / b))
@@ -523,7 +633,9 @@ class _Parser:
                 else:
                     raise RpgleError(f"Can't use {op} between text and a number, or - between two texts; convert with %CHAR or %DEC")
             else:
-                v = as_float(v) + as_float(rhs) if op == "+" else as_float(v) - as_float(rhs)
+                up = _upgrade(v, rhs)
+                a, b = up if up else (as_float(v), as_float(rhs))
+                v = a + b if op == "+" else a - b
         return v
 
     def _parse_term(self) -> Any:
@@ -531,9 +643,11 @@ class _Parser:
         while (t := self._peek()) and t.type == "op" and t.value in ("*", "/"):
             op = self._next().value
             rhs = self._parse_unary()
-            if op == "/" and as_float(rhs) == 0:
+            up = _upgrade(v, rhs)
+            a, b = up if up else (as_float(v), as_float(rhs))
+            if op == "/" and b == 0:
                 raise RpgleError("Division by zero")
-            v = as_float(v) * as_float(rhs) if op == "*" else as_float(v) / as_float(rhs)
+            v = a * b if op == "*" else a / b
         return v
 
     def _parse_unary(self) -> Any:
@@ -543,7 +657,7 @@ class _Parser:
             operand = self._parse_unary()
             if isinstance(operand, str):
                 raise RpgleError("Can't negate text; convert it with %DEC or %INT first")
-            return -as_float(operand)
+            return -operand if isinstance(operand, Decimal) else -as_float(operand)
         return self._parse_primary()
 
     def _parse_primary(self) -> Any:

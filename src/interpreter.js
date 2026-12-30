@@ -28,8 +28,9 @@
 
 'use strict';
 
-const { evalExpr, splitAssignment, toNumber, pow10, asString } = require('./expr');
+const { evalExpr, splitAssignment, asString, truthy } = require('./expr');
 const { FileRuntime, FILE_OPS } = require('./fileops');
+const { Dec } = require('./decimal');
 
 function buildVars(rpgAst, ddsFormats, pfs) {
   const vars = {};
@@ -47,7 +48,7 @@ function buildVars(rpgAst, ddsFormats, pfs) {
       if (f.dtype === 'A') {
         vars[key] = { type: 'A', length: f.length, dec: 0, value: ''.padEnd(f.length, ' ') };
       } else {
-        vars[key] = { type: 'N', length: f.length, dec: f.dec || 0, value: 0 };
+        vars[key] = { type: 'N', length: f.length, dec: f.dec || 0, value: Dec.zero(f.dec || 0) };
       }
     }
   }
@@ -63,7 +64,7 @@ function buildVars(rpgAst, ddsFormats, pfs) {
       if (vars[key]) continue;
       vars[key] = f.dtype === 'A'
         ? { type: 'A', length: f.length, dec: 0, value: ''.padEnd(f.length, ' ') }
-        : { type: 'N', length: f.length, dec: f.dec, value: 0 };
+        : { type: 'N', length: f.length, dec: f.dec, value: Dec.zero(f.dec) };
     }
   }
 
@@ -75,7 +76,9 @@ function buildVars(rpgAst, ddsFormats, pfs) {
       const init = d.init != null ? d.init.replace(/^'|'$/g, '') : '';
       vars[key] = { type: 'A', length: d.length, dec: 0, value: init.padEnd(d.length, ' ').slice(0, d.length) };
     } else {
-      vars[key] = { type: 'N', length: d.length, dec: d.dec, value: d.init != null ? parseFloat(d.init) : 0 };
+      // Exact decimal, even for an INZ literal: 19.99 keeps every digit
+      // instead of picking up binary-float noise (see decimal.js).
+      vars[key] = { type: 'N', length: d.length, dec: d.dec, value: Dec.from(d.init != null ? d.init : 0).quantize(d.dec, 'down') };
     }
   }
 
@@ -266,23 +269,25 @@ function readValue(vars, name) {
 
 function assign(vars, indicators, lvalue, rvalue) {
   const indM = /^\*IN(\d\d)$/i.exec(lvalue);
-  if (indM) { indicators[indM[1]] = Boolean(rvalue); return; }
-  if (/^\*INLR$/i.test(lvalue)) { indicators.LR = Boolean(rvalue); return; }
+  if (indM) { indicators[indM[1]] = truthy(rvalue); return; }
+  if (/^\*INLR$/i.test(lvalue)) { indicators.LR = truthy(rvalue); return; }
   const key = lvalue.trim().toLowerCase();
   const v = vars[key];
   if (!v) throw new Error(`Unknown RPG variable on assignment: ${lvalue}`);
   if (v.type === 'A') {
     v.value = asString(rvalue).slice(0, v.length).padEnd(v.length, ' ');
   } else {
-    // Truncate-on-assign (no rounding) -- the real RPG default, and
-    // what DIV/MVR-based modulo relies on for boundedness.
-    const n = toNumber(rvalue);
-    if (!Number.isFinite(n)) {
+    // Truncate-on-assign (no rounding) -- the real RPG default, and what
+    // DIV/MVR-based modulo relies on for boundedness. Exact decimal, never
+    // through a binary float -- see decimal.js for why that matters.
+    let n;
+    try {
+      n = Dec.from(rvalue);
+    } catch {
       const what = typeof rvalue === 'string' ? `'${rvalue}'` : 'that value';
       throw new Error(`${what} is not a number, so it can't be put in the numeric field ${lvalue.trim()}`);
     }
-    const factor = pow10(v.dec || 0);
-    v.value = Math.trunc(n * factor) / factor;
+    v.value = n.quantize(v.dec || 0, 'down');
   }
 }
 
@@ -293,13 +298,13 @@ function assign(vars, indicators, lvalue, rvalue) {
 // since "000004875" parses as 4875, not 48.75.
 function formatFieldText(v) {
   if (v.type === 'A') return v.value;
-  const n = v.value;
+  const n = v.value; // an exact Dec -- see decimal.js
   if (v.dec > 0) {
-    const body = Math.abs(n).toFixed(v.dec).padStart(v.length + 1, '0');
-    return n < 0 ? '-' + body.slice(1) : body;
+    const body = n.abs().toString().padStart(v.length + 1, '0');
+    return n.isNegative() ? '-' + body.slice(1) : body;
   }
-  if (n < 0) return '-' + String(Math.round(-n)).padStart(Math.max(1, v.length - 1), '0');
-  return String(Math.round(n)).padStart(v.length, '0');
+  if (n.isNegative()) return '-' + n.abs().toString().padStart(Math.max(1, v.length - 1), '0');
+  return n.abs().toString().padStart(v.length, '0');
 }
 
 // Renders a DDS record format against the current variable/indicator
@@ -390,7 +395,7 @@ function* runProgram(rpgAst, ddsFormats, options = {}) {
       case 'IF':
       case 'WHEN': {
         const cond = evalExpr(instr.expr, ctx);
-        pc = cond ? pc + 1 : instr.falseTarget;
+        pc = truthy(cond) ? pc + 1 : instr.falseTarget;
         break;
       }
       case 'OTHER':
@@ -402,7 +407,7 @@ function* runProgram(rpgAst, ddsFormats, options = {}) {
 
       case 'DOW': {
         const cond = evalExpr(instr.expr, ctx);
-        pc = cond ? pc + 1 : instr.falseTarget;
+        pc = truthy(cond) ? pc + 1 : instr.falseTarget;
         break;
       }
       case 'ENDDO':
@@ -421,11 +426,14 @@ function* runProgram(rpgAst, ddsFormats, options = {}) {
       }
 
       case 'DIV': {
-        const f1 = /^-?\d+(\.\d+)?$/.test(instr.factor1) ? parseFloat(instr.factor1) : readValue(vars, instr.factor1);
-        const f2 = /^-?\d+(\.\d+)?$/.test(instr.factor2) ? parseFloat(instr.factor2) : readValue(vars, instr.factor2);
-        if (Number(f2) === 0) throw new Error('DIV: division by zero');
-        const quotient = Math.trunc(f1 / f2);
-        lastDiv = { quotient, remainder: f1 - quotient * f2 };
+        // Every numeric var is an exact Dec (see buildVars), so DIV's
+        // quotient and MVR's remainder stay exact too, not a float64
+        // approximation of them.
+        const f1 = /^-?\d+(\.\d+)?$/.test(instr.factor1) ? Dec.fromText(instr.factor1) : readValue(vars, instr.factor1);
+        const f2 = /^-?\d+(\.\d+)?$/.test(instr.factor2) ? Dec.fromText(instr.factor2) : readValue(vars, instr.factor2);
+        if (f2.isZero()) throw new Error('DIV: division by zero');
+        const quotient = Dec.fromBigInt(f1.quotientTruncated(f2));
+        lastDiv = { quotient, remainder: f1.sub(quotient.mul(f2)) };
         assign(vars, indicators, instr.result, quotient);
         pc++;
         break;

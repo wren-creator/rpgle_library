@@ -42,8 +42,8 @@ func init() {
 		"%LEN":     bifLen,
 		"%SUBST":   bifSubst,
 		"%CHAR":    bifChar,
-		"%DEC":     func(n string, a []Value, _ *Var) (Value, error) { return bifDec(n, a, truncTo) },
-		"%DECH":    func(n string, a []Value, _ *Var) (Value, error) { return bifDec(n, a, halfAdjust) },
+		"%DEC":     func(n string, a []Value, _ *Var) (Value, error) { return bifDec(n, a, "down") },
+		"%DECH":    func(n string, a []Value, _ *Var) (Value, error) { return bifDec(n, a, "half-up") },
 		"%INT":     bifInt(false),
 		"%INTH":    bifInt(true),
 		"%ABS":     bifAbs,
@@ -68,13 +68,21 @@ func arity(name string, args []Value, lo, hi int) error {
 	return nil
 }
 
-// num is a number argument: text must look like one.
-func num(name string, v Value) (float64, error) {
-	n := v.AsFloat()
-	if v.Kind == 'S' && math.IsNaN(n) {
-		return 0, fmt.Errorf("%s: '%s' is not a number", name, v.Str)
+// num is a number argument: a Dec passes through exactly; text is parsed to
+// an exact Dec too (that's the whole point of %DEC on character data), not
+// routed through a binary float first.
+func num(name string, v Value) (Value, error) {
+	switch v.Kind {
+	case 'D':
+		return v, nil
+	case 'S':
+		d, err := DecFromText(v.Str)
+		if err != nil {
+			return Value{}, fmt.Errorf("%s: '%s' is not a number", name, v.Str)
+		}
+		return DecValue(d), nil
 	}
-	return n, nil
+	return NumberValue(v.AsFloat()), nil
 }
 
 // whole is a position, length or count: it must be a number, and any fraction
@@ -155,20 +163,52 @@ func bifChar(name string, args []Value, firstVar *Var) (Value, error) {
 		}
 		return StringValue("0"), nil
 	}
+	// The leading-zero drop ("0.00" -> ".00") is a field's %CHAR
+	// convention, not a property of Dec values in general -- a literal
+	// like 0.0000001 is exact Dec now too, but %CHAR(0.0000001) must
+	// still read "0.0000001", not ".0000001". So the drop only fires
+	// when there's an actual field (firstVar.Dec) behind the value.
 	if firstVar != nil && firstVar.Type == 'N' && firstVar.Dec > 0 {
-		return StringValue(strconv.FormatFloat(v.Num, 'f', firstVar.Dec, 64)), nil
+		var text string
+		if v.Kind == 'D' {
+			text = v.Dec.String()
+		} else {
+			text = strconv.FormatFloat(v.Num, 'f', firstVar.Dec, 64)
+		}
+		return StringValue(stripLeadingZero(text)), nil
 	}
 	s, err := v.text()
 	return StringValue(s), err
 }
 
-func bifDec(name string, args []Value, round func(float64, int) float64) (Value, error) {
+// stripLeadingZero mirrors RPG's %CHAR convention: the leading zero before
+// the decimal point drops when the whole part is zero -- "0.00" -> ".00",
+// "-0.01" -> "-.01".
+func stripLeadingZero(text string) string {
+	if strings.HasPrefix(text, "0.") {
+		return text[1:]
+	}
+	if strings.HasPrefix(text, "-0.") {
+		return "-" + text[2:]
+	}
+	return text
+}
+
+func bifDec(name string, args []Value, mode string) (Value, error) {
 	if err := arity(name, args, 3, 3); err != nil {
 		return Value{}, err
 	}
-	n, err := num(name, args[0])
+	// %DEC's whole job is "give me an exact decimal value" -- so its
+	// first argument always goes through DecFrom, even a plain
+	// float/int literal, instead of num()'s narrower Dec-or-string-only
+	// upgrade.
+	d, err := DecFrom(args[0])
 	if err != nil {
-		return Value{}, err
+		what := "that value"
+		if args[0].Kind == 'S' {
+			what = "'" + args[0].Str + "'"
+		}
+		return Value{}, fmt.Errorf("%s: %s is not a number", name, what)
 	}
 	dec, err := whole(name, args[2])
 	if err != nil {
@@ -177,7 +217,7 @@ func bifDec(name string, args []Value, round func(float64, int) float64) (Value,
 	if dec < 0 || dec > 63 {
 		return Value{}, fmt.Errorf("%s: decimal positions must be 0 to 63, got %d", name, dec)
 	}
-	return NumberValue(round(n, dec)), nil
+	return DecValue(d.Quantize(dec, mode)), nil
 }
 
 func bifInt(half bool) bifFunc {
@@ -189,10 +229,17 @@ func bifInt(half bool) bifFunc {
 		if err != nil {
 			return Value{}, err
 		}
-		if half {
-			return NumberValue(halfAdjust(n, 0)), nil
+		if n.Kind == 'D' {
+			mode := "down"
+			if half {
+				mode = "half-up"
+			}
+			return DecValue(n.Dec.Quantize(0, mode)), nil
 		}
-		return NumberValue(math.Trunc(n)), nil
+		if half {
+			return NumberValue(halfAdjust(n.Num, 0)), nil
+		}
+		return NumberValue(math.Trunc(n.Num)), nil
 	}
 }
 
@@ -201,10 +248,16 @@ func bifAbs(name string, args []Value, _ *Var) (Value, error) {
 		return Value{}, err
 	}
 	n, err := num(name, args[0])
-	return NumberValue(math.Abs(n)), err
+	if err != nil {
+		return Value{}, err
+	}
+	if n.Kind == 'D' {
+		return DecValue(n.Dec.Abs()), nil
+	}
+	return NumberValue(math.Abs(n.Num)), nil
 }
 
-func twoNumbers(name string, args []Value) (a, b float64, err error) {
+func twoNumbers(name string, args []Value) (a, b Value, err error) {
 	if err = arity(name, args, 2, 2); err != nil {
 		return
 	}
@@ -214,9 +267,6 @@ func twoNumbers(name string, args []Value) (a, b float64, err error) {
 	if b, err = num(name, args[1]); err != nil {
 		return
 	}
-	if b == 0 {
-		err = fmt.Errorf("%s: division by zero", name)
-	}
 	return
 }
 
@@ -225,7 +275,18 @@ func bifRem(name string, args []Value, _ *Var) (Value, error) {
 	if err != nil {
 		return Value{}, err
 	}
-	return NumberValue(a - math.Trunc(a/b)*b), nil
+	if a.Kind == 'D' || b.Kind == 'D' {
+		da, db := mustDec(a), mustDec(b)
+		if db.IsZero() {
+			return Value{}, fmt.Errorf("%s: division by zero", name)
+		}
+		q, _ := da.QuotientTruncated(db)
+		return DecValue(da.Sub(decFromBigInt(q).Mul(db))), nil
+	}
+	if b.Num == 0 {
+		return Value{}, fmt.Errorf("%s: division by zero", name)
+	}
+	return NumberValue(a.Num - math.Trunc(a.Num/b.Num)*b.Num), nil
 }
 
 func bifDiv(name string, args []Value, _ *Var) (Value, error) {
@@ -233,7 +294,25 @@ func bifDiv(name string, args []Value, _ *Var) (Value, error) {
 	if err != nil {
 		return Value{}, err
 	}
-	return NumberValue(math.Trunc(a / b)), nil
+	if a.Kind == 'D' || b.Kind == 'D' {
+		da, db := mustDec(a), mustDec(b)
+		if db.IsZero() {
+			return Value{}, fmt.Errorf("%s: division by zero", name)
+		}
+		q, _ := da.QuotientTruncated(db)
+		return DecValue(decFromBigInt(q)), nil
+	}
+	if b.Num == 0 {
+		return Value{}, fmt.Errorf("%s: division by zero", name)
+	}
+	return NumberValue(math.Trunc(a.Num / b.Num)), nil
+}
+
+// mustDec upgrades a num()-produced Value (always 'D' or 'N', never 'S' or
+// 'B') to Dec; the 'N' case can't fail since it's already a finite float64.
+func mustDec(v Value) Dec {
+	d, _ := DecFrom(v)
+	return d
 }
 
 func bifSqrt(name string, args []Value, _ *Var) (Value, error) {
@@ -244,10 +323,20 @@ func bifSqrt(name string, args []Value, _ *Var) (Value, error) {
 	if err != nil {
 		return Value{}, err
 	}
-	if n < 0 {
+	f := n.AsFloat()
+	if f < 0 {
 		return Value{}, fmt.Errorf("%%SQRT of a negative number")
 	}
-	return NumberValue(math.Sqrt(n)), nil
+	return NumberValue(math.Sqrt(f)), nil
+}
+
+// numLess is a < b, exact when either side is Dec (never rounds either
+// side first).
+func numLess(a, b Value) bool {
+	if a.Kind == 'D' || b.Kind == 'D' {
+		return mustDec(a).Cmp(mustDec(b)) < 0
+	}
+	return a.Num < b.Num
 }
 
 func bifMinMax(name string, args []Value, _ *Var) (Value, error) {
@@ -281,11 +370,11 @@ func bifMinMax(name string, args []Value, _ *Var) (Value, error) {
 		if err != nil {
 			return Value{}, err
 		}
-		if (isMin && n < best) || (!isMin && n > best) {
+		if (isMin && numLess(n, best)) || (!isMin && numLess(best, n)) {
 			best = n
 		}
 	}
-	return NumberValue(best), nil
+	return best, nil
 }
 
 func bifScan(name string, args []Value, _ *Var) (Value, error) {

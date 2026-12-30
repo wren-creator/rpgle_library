@@ -27,6 +27,8 @@
 
 'use strict';
 
+const { Dec } = require('./decimal');
+
 function tokenize(src) {
   const tokens = [];
   let i = 0;
@@ -43,7 +45,12 @@ function tokenize(src) {
     if (/[0-9]/.test(c)) {
       let j = i, s = '';
       while (j < src.length && /[0-9.]/.test(src[j])) { s += src[j]; j++; }
-      tokens.push({ type: 'number', value: parseFloat(s) });
+      // Decimal straight from the source digits, not float: a literal like
+      // 0.29 needs to be exact from the start, not just at the point it's
+      // finally stored, or `0.29 * 100` (no variable involved at all, so
+      // there's nothing to recover exactness from afterward) stays
+      // truncated to 28.99.
+      tokens.push({ type: 'number', value: Dec.fromText(s) });
       i = j;
       continue;
     }
@@ -79,15 +86,44 @@ function tokenize(src) {
   return tokens;
 }
 
+// A value as a boolean condition -- a bare numeric expression used
+// without a comparison (IF amt, say) is true when nonzero; a Dec object
+// is always JS-truthy on its own, so this can't just be Boolean(v).
+function truthy(v) { return v instanceof Dec ? !v.isZero() : Boolean(v); }
+
+// Any value (Dec, boolean or plain number) as an exact Dec -- used to
+// compare or combine it with a value that's already Dec, without ever
+// routing the comparison/arithmetic through a binary float.
+function asDec(v) { return v instanceof Dec ? v : Dec.from(v); }
+
+// Like asDec, but null instead of throwing -- for the raw +, -, *, /
+// operators (unlike a BIF argument), garbage text mixed with a Dec
+// literal falls back to the old NaN-propagating float path (e.g.
+// '0x10' * 1 stays NaN) rather than becoming a hard error.
+function tryDec(v) {
+  try { return asDec(v); } catch { return null; }
+}
+
 // RPG compares character data as if both sides were blank-padded, so a
 // 20-character field holding BOB equals 'BOB'. Trailing blanks never matter.
 function valuesEqual(a, b) {
   if (typeof a === 'string' && typeof b === 'string') return a.trimEnd() === b.trimEnd();
+  if (typeof a !== 'string' && typeof b !== 'string' && (a instanceof Dec || b instanceof Dec)) {
+    const da = tryDec(a), db = tryDec(b);
+    // Both exact: never rounds either side. Otherwise one side is a NaN
+    // from garbage arithmetic (e.g. 'a' * 2) -- NaN is never equal to
+    // anything, same as the old float path.
+    if (da && db) return da.cmp(db) === 0;
+  }
   return a === b;
 }
 
 function valueLess(a, b) {
   if (typeof a === 'string' && typeof b === 'string') return a.trimEnd() < b.trimEnd();
+  if (typeof a !== 'string' && typeof b !== 'string' && (a instanceof Dec || b instanceof Dec)) {
+    const da = tryDec(a), db = tryDec(b);
+    if (da && db) return da.cmp(db) < 0;
+  }
   return toNumber(a) < toNumber(b);
 }
 
@@ -101,6 +137,7 @@ const NUMBER_TEXT = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 
 // Reads a value as a number: NaN if it isn't one.
 function toNumber(value) {
+  if (value instanceof Dec) return value.toNumber();
   if (typeof value === 'number') return value;
   if (typeof value === 'boolean') return value ? 1 : 0;
   if (typeof value === 'string') {
@@ -117,6 +154,9 @@ function pow10(n) { return Number('1e' + n); }
 // A number as text: a whole number prints every digit exactly; anything else
 // prints the shortest digits that round-trip, and never in exponent form.
 function formatNumber(n) {
+  // A Dec already carries its own exact decimal positions (e.g. the
+  // trailing zeros from a quantized packed field) -- just print them.
+  if (n instanceof Dec) return n.toString();
   if (!Number.isFinite(n)) throw new Error("That value is not a number, so it can't be turned into text");
   if (Number.isInteger(n)) return BigInt(n).toString();
   const text = String(n);
@@ -136,7 +176,7 @@ function formatNumber(n) {
 function asString(v) {
   if (typeof v === 'string') return v;
   if (typeof v === 'boolean') return v ? 'true' : 'false';
-  if (typeof v === 'number') return formatNumber(v);
+  if (typeof v === 'number' || v instanceof Dec) return formatNumber(v);
   return '';
 }
 
@@ -152,11 +192,19 @@ function arity(name, args, lo, hi = lo) {
   }
 }
 
-// A number argument: text must look like one.
+// A number argument: a Dec passes through exactly; text is parsed to an
+// exact Dec too (that's the whole point of %DEC on character data), not
+// routed through a binary float first.
 function num(name, v) {
-  const n = toNumber(v);
-  if (typeof v === 'string' && Number.isNaN(n)) throw new Error(`${name}: '${v}' is not a number`);
-  return n;
+  if (v instanceof Dec) return v;
+  if (typeof v === 'string') {
+    try {
+      return Dec.fromText(v);
+    } catch {
+      throw new Error(`${name}: '${v}' is not a number`);
+    }
+  }
+  return toNumber(v);
 }
 
 // A position, length or count: must be a number; any fraction is dropped.
@@ -166,8 +214,24 @@ function whole(name, v) {
   return Math.trunc(n);
 }
 
-const truncTo = (n, dec) => { const f = pow10(dec); return Math.trunc(n * f) / f; };
+// If either operand is an exact Dec, coerces both to Dec so the arithmetic
+// never passes through a binary float -- that's what lost a cent on cases
+// like 0.29 * 100. Returns null when neither operand is Dec, so plain
+// number arithmetic proceeds exactly as before.
+function upgrade(a, b) {
+  if (a instanceof Dec || b instanceof Dec) return [asDec(a), asDec(b)];
+  return null;
+}
+
 const halfAdjust = (n, dec) => { const f = pow10(dec); const r = Math.floor(Math.abs(n) * f + 0.5); return (n < 0 ? -r : r) / f; };
+
+// RPG's %CHAR drops the leading zero before the decimal point when the
+// whole part is zero: "0.00" -> ".00", "-0.01" -> "-.01".
+function stripLeadingZero(text) {
+  if (text.startsWith('0.')) return text.slice(1);
+  if (text.startsWith('-0.')) return '-' + text.slice(2);
+  return text;
+}
 
 // Text is counted in characters (code points), not UTF-16 units.
 const chars = (s) => Array.from(s);
@@ -195,29 +259,66 @@ const BIFS = {
     const v = args[0];
     if (typeof v === 'string') return v;
     if (typeof v === 'boolean') return v ? '1' : '0';
-    if (firstVar && firstVar.type === 'N' && firstVar.dec) return Number(v).toFixed(firstVar.dec);
-    return formatNumber(Number(v));
+    // The leading-zero drop ("0.00" -> ".00") is a field's %CHAR
+    // convention, not a property of Dec values in general -- a literal
+    // like 0.0000001 is exact Dec now too, but %CHAR(0.0000001) must
+    // still read "0.0000001", not ".0000001". So the drop only fires
+    // when there's an actual field (firstVar.dec) behind the value.
+    if (firstVar && firstVar.type === 'N' && firstVar.dec) {
+      const text = v instanceof Dec ? v.toString() : Number(v).toFixed(firstVar.dec);
+      return stripLeadingZero(text);
+    }
+    return formatNumber(v instanceof Dec ? v : Number(v));
   },
-  '%DEC': (name, args) => decimal(name, args, truncTo),
-  '%DECH': (name, args) => decimal(name, args, halfAdjust),
-  '%INT': (name, args) => { arity(name, args, 1); return Math.trunc(num(name, args[0])); },
-  '%INTH': (name, args) => { arity(name, args, 1); return halfAdjust(num(name, args[0]), 0); },
-  '%ABS': (name, args) => { arity(name, args, 1); return Math.abs(num(name, args[0])); },
+  // %DEC's whole job is "give me an exact decimal value" -- so its first
+  // argument always goes through Dec.from, even a plain float/int
+  // literal, instead of num()'s narrower Dec-or-string-only upgrade.
+  '%DEC': (name, args) => decimal(name, args, 'down'),
+  '%DECH': (name, args) => decimal(name, args, 'half-up'),
+  '%INT': (name, args) => {
+    arity(name, args, 1);
+    const n = num(name, args[0]);
+    return n instanceof Dec ? n.quantize(0, 'down') : Math.trunc(n);
+  },
+  '%INTH': (name, args) => {
+    arity(name, args, 1);
+    const n = num(name, args[0]);
+    return n instanceof Dec ? n.quantize(0, 'half-up') : halfAdjust(n, 0);
+  },
+  '%ABS': (name, args) => {
+    arity(name, args, 1);
+    const n = num(name, args[0]);
+    return n instanceof Dec ? n.abs() : Math.abs(n);
+  },
   '%REM': (name, args) => {
     arity(name, args, 2);
     const a = num(name, args[0]), b = num(name, args[1]);
+    const up = upgrade(a, b);
+    if (up) {
+      const [da, db] = up;
+      if (db.isZero()) throw new Error(`${name}: division by zero`);
+      const q = Dec.fromBigInt(da.quotientTruncated(db));
+      return da.sub(q.mul(db));
+    }
     if (b === 0) throw new Error(`${name}: division by zero`);
     return a - Math.trunc(a / b) * b;
   },
   '%DIV': (name, args) => {
     arity(name, args, 2);
     const a = num(name, args[0]), b = num(name, args[1]);
+    const up = upgrade(a, b);
+    if (up) {
+      const [da, db] = up;
+      if (db.isZero()) throw new Error(`${name}: division by zero`);
+      return Dec.fromBigInt(da.quotientTruncated(db));
+    }
     if (b === 0) throw new Error(`${name}: division by zero`);
     return Math.trunc(a / b);
   },
   '%SQRT': (name, args) => {
     arity(name, args, 1);
-    const n = num(name, args[0]);
+    const raw = num(name, args[0]);
+    const n = raw instanceof Dec ? raw.toNumber() : raw;
     if (n < 0) throw new Error('%SQRT of a negative number');
     return Math.sqrt(n);
   },
@@ -243,22 +344,31 @@ const BIFS = {
   },
 };
 
-function decimal(name, args, round) {
+function decimal(name, args, mode) {
   arity(name, args, 3);
-  const n = num(name, args[0]);
   const dec = whole(name, args[2]);
   if (dec < 0 || dec > 63) throw new Error(`${name}: decimal positions must be 0 to 63, got ${dec}`);
-  return round(n, dec);
+  let n;
+  try {
+    n = Dec.from(args[0]);
+  } catch {
+    throw new Error(`${name}: ${typeof args[0] === 'string' ? `'${args[0]}'` : 'that value'} is not a number`);
+  }
+  return n.quantize(dec, mode);
 }
+
+// a < b, exact when either side is Dec (never rounds either side first).
+function numLess(a, b) { return (a instanceof Dec || b instanceof Dec) ? asDec(a).cmp(asDec(b)) < 0 : a < b; }
 
 function minMax(name, args) {
   arity(name, args, 2, 99);
-  const better = name === '%MIN' ? (a, b) => a < b : (a, b) => a > b;
   if (args.every((a) => typeof a === 'string')) {
     // compared without trailing blanks, but the original value comes back
-    return args.reduce((best, a) => (better(a.trimEnd(), best.trimEnd()) ? a : best));
+    const better = name === '%MIN' ? (a, b) => a.trimEnd() < b.trimEnd() : (a, b) => a.trimEnd() > b.trimEnd();
+    return args.reduce((best, a) => (better(a, best) ? a : best));
   }
   const nums = args.map((a) => num(name, a));
+  const better = name === '%MIN' ? (a, b) => numLess(a, b) : (a, b) => numLess(b, a);
   return nums.reduce((best, n) => (better(n, best) ? n : best));
 }
 
@@ -285,7 +395,7 @@ class Parser {
       // JS's || would short-circuit and skip parsing it, leaving
       // trailing tokens whenever the left side is already true.
       const rhs = this.parseAnd();
-      v = Boolean(v) || Boolean(rhs);
+      v = truthy(v) || truthy(rhs);
     }
     return v;
   }
@@ -294,7 +404,7 @@ class Parser {
   parseNot() {
     if (this.peek() && this.peek().type === 'logic' && this.peek().value === 'NOT') {
       this.next();
-      return !Boolean(this.parseNot());
+      return !truthy(this.parseNot());
     }
     return this.parseCompare();
   }
@@ -306,7 +416,7 @@ class Parser {
       // Same reasoning as parseOr: always parse the right side, even
       // if the left side is already false.
       const rhs = this.parseNot();
-      v = Boolean(v) && Boolean(rhs);
+      v = truthy(v) && truthy(rhs);
     }
     return v;
   }
@@ -340,6 +450,11 @@ class Parser {
         // "a1" or NaN, so it's an error.
         if (op === '+' && typeof v === 'string' && typeof rhs === 'string') v = v + rhs;
         else throw new Error(`Can't use ${op} between text and a number, or - between two texts`);
+      } else if (v instanceof Dec || rhs instanceof Dec) {
+        // Exact decimal math -- never through a binary float, which is
+        // what lost a cent on cases like 100 - 1176.34.
+        const a = asDec(v), b = asDec(rhs);
+        v = op === '+' ? a.add(b) : a.sub(b);
       } else {
         v = op === '+' ? v + rhs : v - rhs;
       }
@@ -352,9 +467,18 @@ class Parser {
     while (this.peek() && this.peek().type === 'op' && (this.peek().value === '*' || this.peek().value === '/')) {
       const op = this.next().value;
       const rhs = this.parseUnary();
-      const a = toNumber(v), b = toNumber(rhs);
-      if (op === '/' && b === 0) throw new Error('Division by zero');
-      v = op === '*' ? a * b : a / b;
+      const [a, b] = (v instanceof Dec || rhs instanceof Dec) ? [tryDec(v), tryDec(rhs)] : [null, null];
+      if (a && b) {
+        if (op === '/' && b.isZero()) throw new Error('Division by zero');
+        v = op === '*' ? a.mul(b) : a.div(b);
+      } else {
+        // Either neither side is Dec, or one side is text that isn't a
+        // number at all (e.g. '0x10' * 1) -- the old NaN-propagating
+        // float path, not a hard error, for parity with that case.
+        const na = toNumber(v), nb = toNumber(rhs);
+        if (op === '/' && nb === 0) throw new Error('Division by zero');
+        v = op === '*' ? na * nb : na / nb;
+      }
     }
     return v;
   }
@@ -364,7 +488,7 @@ class Parser {
       this.next();
       const operand = this.parseUnary();
       if (typeof operand === 'string') throw new Error("Can't negate text");
-      return -operand;
+      return operand instanceof Dec ? operand.neg() : -operand;
     }
     return this.parsePrimary();
   }
@@ -482,4 +606,4 @@ function splitAssignment(src) {
   return { lvalue: src.slice(0, eq).trim(), rvalueSrc: src.slice(eq + 1).trim() };
 }
 
-module.exports = { evalExpr, splitAssignment, splitTop, toNumber, pow10, asString };
+module.exports = { evalExpr, splitAssignment, splitTop, toNumber, pow10, asString, truthy };

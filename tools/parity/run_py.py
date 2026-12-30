@@ -2,6 +2,7 @@
 import json
 import pathlib
 import sys
+from decimal import Decimal
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "python" / "src"))
 from rpgle import Context, Var, eval_expr, parse_rpgle, parse_dds, run_program, compile_program, Resume, RpgleError
@@ -9,12 +10,18 @@ from rpgle.interpreter import _format_field_text
 C = json.load(open(sys.argv[1]))
 def val(v):
     if isinstance(v, bool): return {"t": "b", "v": v}
-    if isinstance(v, (int, float)):
-        if v != v or v in (float("inf"), float("-inf")): return {"error": True, "nonfinite": True}
-        return {"t": "n", "v": float(v)}
+    if isinstance(v, (int, float, Decimal)):
+        f = float(v)  # packed/zoned is exact Decimal here; JS/Go have no such type, so compare as a plain number
+        if f != f or f in (float("inf"), float("-inf")): return {"error": True, "nonfinite": True}
+        return {"t": "n", "v": f}
     return {"t": "s", "v": v}
 out = {}
-ctx = Context(vars={"name": Var(type="A", length=20, dec=0, value="BOB".ljust(20)), "other": Var(type="A", length=5, dec=0, value="BOB  "), "money": Var(type="N", length=9, dec=2, value=5.0), "whole": Var(type="N", length=5, dec=0, value=5.0)}, indicators={"03": True})
+# money/whole hold Decimal, the way a real packed field would (see
+# expr.py's as_decimal): a bare float here, e.g. value=5.0, doesn't carry
+# money's declared 2 decimal places, so %char(money + 1) would come out
+# "6.0" instead of the correct "6.00" -- an artifact of this fixture, not
+# of a real program, where such a field is never anything but Decimal.
+ctx = Context(vars={"name": Var(type="A", length=20, dec=0, value="BOB".ljust(20)), "other": Var(type="A", length=5, dec=0, value="BOB  "), "money": Var(type="N", length=9, dec=2, value=Decimal("5.00")), "whole": Var(type="N", length=5, dec=0, value=Decimal("5"))}, indicators={"03": True})
 out["exprs"] = []
 for e in C["exprs"]:
     try: out["exprs"].append(val(eval_expr(e, ctx)))

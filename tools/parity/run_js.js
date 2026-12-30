@@ -6,14 +6,22 @@ const { evalExpr } = require(root + "/src/expr");
 const { parseRpgle } = require(root + "/src/rpgle");
 const { parseDds } = require(root + "/src/dds");
 const { runProgram, compile, renderFormat } = require(root + "/src/interpreter");
+const { Dec } = require(root + "/src/decimal");
 const C = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-const val = (v) => typeof v === "boolean" ? { t: "b", v } : typeof v === "number" ? { t: "n", v } : { t: "s", v };
+// packed/zoned is exact Dec here; JS has no such type in the other ports'
+// output, so compare as a plain number.
+const val = (v) => typeof v === "boolean" ? { t: "b", v } : (typeof v === "number" || v instanceof Dec) ? { t: "n", v: v instanceof Dec ? v.toNumber() : v } : { t: "s", v };
 const out = {};
-const ctx = { vars: { name: { type: "A", length: 20, dec: 0, value: "BOB".padEnd(20) }, other: { type: "A", length: 5, dec: 0, value: "BOB  " }, money: { type: "N", length: 9, dec: 2, value: 5 }, whole: { type: "N", length: 5, dec: 0, value: 5 } }, indicators: { "03": true } };
+// money/whole hold Dec, the way a real packed field would (see
+// src/decimal.js): a bare number here doesn't carry money's declared 2
+// decimal places, so %char(money + 1) would come out "6" instead of the
+// correct "6.00" -- an artifact of this fixture, not of a real program.
+const ctx = { vars: { name: { type: "A", length: 20, dec: 0, value: "BOB".padEnd(20) }, other: { type: "A", length: 5, dec: 0, value: "BOB  " }, money: { type: "N", length: 9, dec: 2, value: Dec.fromText("5.00") }, whole: { type: "N", length: 5, dec: 0, value: Dec.fromText("5") } }, indicators: { "03": true } };
 const safe = (f, onErr) => { try { return f(); } catch (e) { return onErr; } };
-out.exprs = C.exprs.map((e) => safe(() => { const v = evalExpr(e, ctx); return typeof v === "number" && !Number.isFinite(v) ? { error: true, nonfinite: true } : val(v); }, { error: true }));
+const isNonfinite = (v) => (typeof v === "number" && !Number.isFinite(v));
+out.exprs = C.exprs.map((e) => safe(() => { const v = evalExpr(e, ctx); return isNonfinite(v) ? { error: true, nonfinite: true } : val(v); }, { error: true }));
 const dds1 = parseDds("     A          R MAIN\n     A            AMT            9  2O  1  1\n");
-out.render = C.render.map(([v, d, l]) => renderFormat(dds1.formats.MAIN, { amt: { type: "N", length: l, dec: d, value: v } }, {}).fields[0].text);
+out.render = C.render.map(([v, d, l]) => renderFormat(dds1.formats.MAIN, { amt: { type: "N", length: l, dec: d, value: Dec.from(v).quantize(d, "down") } }, {}).fields[0].text);
 const dline = (kw, name, length, dec) => "     D" + name.padEnd(17) + "S" + String(length).padStart(15) + (dec !== "" ? String(dec).padStart(3) : "   ") + " " + kw;
 out.dspecs = C.dspecs.map(([kw, name, length, dec]) => safe(() => { const d = parseRpgle(dline(kw, name, length, dec)).dspecs[0]; return { ok: [d.name, d.length, d.dec, d.init] }; }, { error: true }));
 out.specs = C.specs.map((s) => safe(() => { parseRpgle(s); return { ok: true }; }, { error: true }));

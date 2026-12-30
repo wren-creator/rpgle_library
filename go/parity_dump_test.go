@@ -72,12 +72,14 @@ func TestParityDump(t *testing.T) {
 }
 
 func parityExprs(exprs []string) []any {
+	money, _ := rpgle.DecFromText("5.00")
+	whole, _ := rpgle.DecFromText("5")
 	ctx := &rpgle.Context{
 		Vars: map[string]*rpgle.Var{
 			"name":  {Type: 'A', Length: 20, Dec: 0, Value: rpgle.StringValue(fmt.Sprintf("%-20s", "BOB"))},
 			"other": {Type: 'A', Length: 5, Dec: 0, Value: rpgle.StringValue("BOB  ")},
-			"money": {Type: 'N', Length: 9, Dec: 2, Value: rpgle.NumberValue(5)},
-			"whole": {Type: 'N', Length: 5, Dec: 0, Value: rpgle.NumberValue(5)},
+			"money": {Type: 'N', Length: 9, Dec: 2, Value: rpgle.DecValue(money)},
+			"whole": {Type: 'N', Length: 5, Dec: 0, Value: rpgle.DecValue(whole)},
 		},
 		Indicators: map[string]bool{"03": true},
 	}
@@ -89,6 +91,17 @@ func parityExprs(exprs []string) []any {
 			out = append(out, parityErr)
 		case v.Kind == 'B':
 			out = append(out, map[string]any{"t": "b", "v": v.Bool})
+		case v.Kind == 'D':
+			// Compared as a plain float, same as Python/JS: JS/Go have
+			// no exact-decimal type to compare bit-for-bit across ports,
+			// so exactness itself is covered by separate %CHAR-returning
+			// (text) cases elsewhere in cases.json, not here.
+			f := v.Dec.Float64()
+			if math.IsInf(f, 0) || math.IsNaN(f) {
+				out = append(out, map[string]any{"error": true, "nonfinite": true})
+			} else {
+				out = append(out, map[string]any{"t": "n", "v": f})
+			}
 		case v.Kind == 'N':
 			if math.IsInf(v.Num, 0) || math.IsNaN(v.Num) {
 				out = append(out, map[string]any{"error": true, "nonfinite": true})
@@ -106,7 +119,9 @@ func parityRender(cases [][]float64) []string {
 	dds, _ := rpgle.ParseDDS("     A          R MAIN\n     A            AMT            9  2O  1  1\n")
 	var out []string
 	for _, r := range cases {
-		vars := map[string]*rpgle.Var{"amt": {Type: 'N', Length: int(r[2]), Dec: int(r[1]), Value: rpgle.NumberValue(r[0])}}
+		dec := int(r[1])
+		d, _ := rpgle.DecFromFloat(r[0])
+		vars := map[string]*rpgle.Var{"amt": {Type: 'N', Length: int(r[2]), Dec: dec, Value: rpgle.DecValue(d.Quantize(dec, "down"))}}
 		out = append(out, rpgle.RenderFormat(dds.Formats["MAIN"], vars, map[string]bool{}).Fields[0].Text)
 	}
 	return out

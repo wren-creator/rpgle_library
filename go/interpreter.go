@@ -6,7 +6,6 @@ import (
 	"math"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -66,7 +65,7 @@ func BuildVarsWith(prog *Program, dds *DDS, pfs map[string]*PhysicalFile) map[st
 				if f.Dec != nil {
 					dec = *f.Dec
 				}
-				vars[key] = &Var{Type: 'N', Length: f.Length, Dec: dec, Value: NumberValue(0)}
+				vars[key] = &Var{Type: 'N', Length: f.Length, Dec: dec, Value: DecValue(decZero(dec))}
 			}
 		}
 	}
@@ -84,7 +83,7 @@ func BuildVarsWith(prog *Program, dds *DDS, pfs map[string]*PhysicalFile) map[st
 			if f.DType == "A" {
 				vars[key] = &Var{Type: 'A', Length: f.Length, Value: StringValue(strings.Repeat(" ", f.Length))}
 			} else {
-				vars[key] = &Var{Type: 'N', Length: f.Length, Dec: f.Dec, Value: NumberValue(0)}
+				vars[key] = &Var{Type: 'N', Length: f.Length, Dec: f.Dec, Value: DecValue(decZero(f.Dec))}
 			}
 		}
 	}
@@ -101,13 +100,16 @@ func BuildVarsWith(prog *Program, dds *DDS, pfs map[string]*PhysicalFile) map[st
 			}
 			vars[key] = &Var{Type: 'A', Length: d.Length, Dec: 0, Value: StringValue(padEndTrunc(init, d.Length))}
 		} else {
-			val := 0.0
+			// Exact decimal, even for an INZ literal: 19.99 keeps every
+			// digit instead of picking up binary-float noise (see
+			// decimal.go).
+			val := decZero(*d.Dec)
 			if d.Init != nil {
-				if f, err := strconv.ParseFloat(*d.Init, 64); err == nil {
-					val = f
+				if parsed, err := DecFromText(*d.Init); err == nil {
+					val = parsed
 				}
 			}
-			vars[key] = &Var{Type: 'N', Length: d.Length, Dec: *d.Dec, Value: NumberValue(val)}
+			vars[key] = &Var{Type: 'N', Length: d.Length, Dec: *d.Dec, Value: DecValue(val.Quantize(*d.Dec, "down"))}
 		}
 	}
 
@@ -388,19 +390,18 @@ func readValue(vars map[string]*Var, name string) (Value, error) {
 	return v.Value, nil
 }
 
-func numericOperand(vars map[string]*Var, operand string) (float64, error) {
+// numericOperand reads a DIV/MVR factor as an exact Dec -- every numeric
+// var is one (see BuildVarsWith), so DIV's quotient and MVR's remainder
+// stay exact too, not a float64 approximation of them.
+func numericOperand(vars map[string]*Var, operand string) (Dec, error) {
 	if numLitRe.MatchString(operand) {
-		f, err := strconv.ParseFloat(operand, 64)
-		if err != nil {
-			return 0, err
-		}
-		return f, nil
+		return DecFromText(operand)
 	}
 	v, err := readValue(vars, operand)
 	if err != nil {
-		return 0, err
+		return Dec{}, err
 	}
-	return v.AsFloat(), nil
+	return DecFrom(v)
 }
 
 var (
@@ -413,6 +414,8 @@ func toNumber(v Value) (float64, bool) {
 	switch v.Kind {
 	case 'N':
 		return v.Num, !math.IsNaN(v.Num) && !math.IsInf(v.Num, 0)
+	case 'D':
+		return v.Dec.Float64(), true
 	case 'B':
 		if v.Bool {
 			return 1, true
@@ -446,17 +449,17 @@ func assign(vars map[string]*Var, indicators map[string]bool, lvalue string, rva
 		v.Value = StringValue(padEndTrunc(text, v.Length))
 	} else {
 		// Truncate-on-assign (no rounding) -- the real RPG default, and
-		// what DIV/MVR-based modulo relies on for boundedness.
-		n, ok := toNumber(rvalue)
-		if !ok {
+		// what DIV/MVR-based modulo relies on for boundedness. Exact
+		// decimal, never through a binary float -- see decimal.go for why.
+		d, err := DecFrom(rvalue)
+		if err != nil {
 			what := "that value"
 			if rvalue.Kind == 'S' {
 				what = "'" + rvalue.Str + "'"
 			}
 			return fmt.Errorf("%s is not a number, so it can't be put in the numeric field %s", what, strings.TrimSpace(lvalue))
 		}
-		factor := pow10(v.Dec)
-		v.Value = NumberValue(math.Trunc(n*factor) / factor)
+		v.Value = DecValue(d.Quantize(v.Dec, "down"))
 	}
 	return nil
 }
@@ -483,22 +486,22 @@ func formatFieldText(v *Var) string {
 	if v.Type == 'A' {
 		return v.Value.Str
 	}
-	n := v.Value.Num
+	n := v.Value.Dec // an exact Dec -- see decimal.go
 	if v.Dec > 0 {
-		body := fmt.Sprintf("%0*.*f", v.Length+1, v.Dec, math.Abs(n))
-		if n < 0 {
+		body := padStartZero(n.Abs().String(), v.Length+1)
+		if n.IsNegative() {
 			return "-" + body[1:]
 		}
 		return body
 	}
-	if n < 0 {
+	if n.IsNegative() {
 		width := v.Length - 1
 		if width < 1 {
 			width = 1
 		}
-		return "-" + padStartZero(strconv.FormatInt(int64(math.Round(-n)), 10), width)
+		return "-" + padStartZero(n.Abs().String(), width)
 	}
-	return padStartZero(strconv.FormatInt(int64(math.Round(n)), 10), v.Length)
+	return padStartZero(n.Abs().String(), v.Length)
 }
 
 // RenderedField is one field or constant, positioned and formatted,
@@ -677,7 +680,7 @@ func (r *Runner) execute(prog *Program, dds *DDS, opts RunOptions) {
 
 	var callStack []int
 	pc := 0
-	var lastDivRemainder float64
+	var lastDivRemainder Dec
 
 	for pc < len(instrs) {
 		in := instrs[pc]
@@ -765,6 +768,9 @@ func (r *Runner) execute(prog *Program, dds *DDS, opts RunOptions) {
 			pc = target
 
 		case "DIV":
+			// Every numeric var is an exact Dec (see BuildVarsWith), so
+			// DIV's quotient and MVR's remainder stay exact too, not a
+			// float64 approximation of them.
 			f1, err := numericOperand(vars, in.Factor1)
 			if err != nil {
 				r.doneCh <- err
@@ -775,20 +781,21 @@ func (r *Runner) execute(prog *Program, dds *DDS, opts RunOptions) {
 				r.doneCh <- err
 				return
 			}
-			if f2 == 0 {
+			quotientInt, err := f1.QuotientTruncated(f2)
+			if err != nil {
 				r.doneCh <- fmt.Errorf("DIV: division by zero")
 				return
 			}
-			quotient := math.Trunc(f1 / f2)
-			lastDivRemainder = f1 - quotient*f2
-			if err := assign(vars, indicators, in.Result, NumberValue(quotient)); err != nil {
+			quotient := decFromBigInt(quotientInt)
+			lastDivRemainder = f1.Sub(quotient.Mul(f2))
+			if err := assign(vars, indicators, in.Result, DecValue(quotient)); err != nil {
 				r.doneCh <- err
 				return
 			}
 			pc++
 
 		case "MVR":
-			if err := assign(vars, indicators, in.Result, NumberValue(lastDivRemainder)); err != nil {
+			if err := assign(vars, indicators, in.Result, DecValue(lastDivRemainder)); err != nil {
 				r.doneCh <- err
 				return
 			}

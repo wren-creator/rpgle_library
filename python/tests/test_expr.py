@@ -1,4 +1,5 @@
 import unittest
+from decimal import Decimal
 
 from rpgle import Context, RpgleError, Var, eval_expr, split_assignment
 
@@ -109,8 +110,11 @@ class TestBuiltIns(unittest.TestCase):
                 ("%int(-7.9)", -7.0),
                 ("%inth(7.5)", 8.0),
                 ("%inth(-7.5)", -8.0),
-                ("%dec('12.345' : 5 : 2)", 12.34),
-                ("%dech('12.345' : 5 : 2)", 12.35),
+                # %DEC/%DECH are exact decimal, not binary float, so these
+                # compare against Decimal: 12.34 and 12.35 can't be
+                # represented exactly as a float, only as a Decimal.
+                ("%dec('12.345' : 5 : 2)", Decimal("12.34")),
+                ("%dech('12.345' : 5 : 2)", Decimal("12.35")),
                 ("%rem(17 : 5)", 2.0),
                 ("%div(17 : 5)", 3.0),
                 ("%sqrt(16)", 4.0),
@@ -140,11 +144,28 @@ class TestBuiltIns(unittest.TestCase):
         )
 
     def test_char_uses_the_variables_declared_decimals(self):
+        # money holds Decimal, the way a real packed(9:2) field would (see
+        # expr.py's as_decimal) -- not a bare float, which would lose the
+        # field's own 2 decimal places before %char ever saw it.
         ctx = ctx_with(
-            money=Var(type="N", length=9, dec=2, value=5.0),
+            money=Var(type="N", length=9, dec=2, value=Decimal("5.00")),
             whole=Var(type="N", length=5, dec=0, value=5.0),
         )
-        self.check([("%char(money)", "5.00"), ("%char(whole)", "5"), ("%char(money + 1)", "6"), ("%char('x')", "x")], ctx)
+        # money + 1 is still a 2-decimal result (fixed-point addition keeps
+        # the operand's decimal positions), so %char shows "6.00", not "6".
+        self.check([("%char(money)", "5.00"), ("%char(whole)", "5"), ("%char(money + 1)", "6.00"), ("%char('x')", "x")], ctx)
+
+    def test_char_of_a_field_drops_the_leading_zero_before_the_decimal_point(self):
+        # Reported by John Hirst: IBM i's %CHAR of a packed/zoned field
+        # shows ".00" and "-.01", not "0.00" and "-0.01" -- but only for an
+        # actual field (var.dec); %char(0.0000001), a bare literal with no
+        # field behind it, must still show the leading zero (see
+        # test_numbers_become_text_in_plain_decimal_never_exponent_form).
+        ctx = ctx_with(
+            zero=Var(type="N", length=9, dec=2, value=Decimal("0.00")),
+            neg=Var(type="N", length=9, dec=2, value=Decimal("-0.01")),
+        )
+        self.check([("%char(zero)", ".00"), ("%char(neg)", "-.01")], ctx)
 
     def test_string_plus_joins_text(self):
         self.check([("'ab' + 'cd'", "abcd"), ("'a' + %char(5) + 'b'", "a5b"), ("1 + 2", 3.0)])
@@ -206,8 +227,14 @@ class TestBuiltInEdges(unittest.TestCase):
                 ("%char(0.0000001)", "0.0000001"),
                 ("%char(0.00001234)", "0.00001234"),
                 ("%char(10000000000000000000000)", "10000000000000000000000"),
-                ("%char(123456789012345678)", "123456789012345680"),
-                ("%char(0.1 + 0.2)", "0.30000000000000004"),
+                # A numeric literal is exact Decimal straight from the source
+                # digits (expr.py's tokenizer), not a binary float, so every
+                # digit survives -- unlike the old float64 path, which lost
+                # precision past ~17 significant digits (123456789012345680).
+                ("%char(123456789012345678)", "123456789012345678"),
+                # Same reason 0.1 + 0.2 is exactly 0.3 now, not float's
+                # famous 0.30000000000000004.
+                ("%char(0.1 + 0.2)", "0.3"),
                 ("%char(-2.5)", "-2.5"),
                 ("%char(7)", "7"),
             ]
