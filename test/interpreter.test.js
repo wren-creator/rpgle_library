@@ -8,6 +8,7 @@ const path = require('path');
 const { parseDds } = require('../src/dds');
 const { parseRpgle } = require('../src/rpgle');
 const { runProgram, buildVars, compile, renderFormat } = require('../src/interpreter');
+const { Dec } = require('../src/decimal');
 
 const PROG_DIR = path.join(__dirname, '..', 'programs');
 const ddsSource = fs.readFileSync(path.join(PROG_DIR, 'adventure.dspf'), 'utf8');
@@ -18,10 +19,12 @@ test('buildVars binds DDS fields and D-spec standalone fields, DDS field wins on
   const rpg = parseRpgle(rpgSource);
   const vars = buildVars(rpg, dds);
 
-  // DDS-bound field (numeric, from MAIN's PLRHP 3 0).
+  // DDS-bound field (numeric, from MAIN's PLRHP 3 0). Every numeric var
+  // is an exact Dec now (see src/decimal.js), so these compare its text
+  // form, not a bare JS number.
   assert.equal(vars.plrhp.type, 'N');
   assert.equal(vars.plrhp.length, 3);
-  assert.equal(vars.plrhp.value, 0);
+  assert.equal(String(vars.plrhp.value), '0');
 
   // DDS-bound field (character, from MAIN's LOCTXT 30A).
   assert.equal(vars.loctxt.type, 'A');
@@ -29,9 +32,9 @@ test('buildVars binds DDS fields and D-spec standalone fields, DDS field wins on
 
   // D-spec standalone field with INZ.
   assert.equal(vars.seed.type, 'N');
-  assert.equal(vars.seed.value, 17);
-  assert.equal(vars.loc.value, 1);
-  assert.equal(vars.killcnt.value, 0);
+  assert.equal(String(vars.seed.value), '17');
+  assert.equal(String(vars.loc.value), '1');
+  assert.equal(String(vars.killcnt.value), '0');
 });
 
 test('compile backpatches IF/ELSE/ENDIF jump targets correctly', () => {
@@ -131,8 +134,10 @@ test('ADVENTURE: always-fight playthrough stays in bounds and eventually ends (w
 // back in: "000004875" would parse as 4875, not 48.75. (Parity with Python.)
 test('a numeric field with decimals shows its decimal point', () => {
   const dds = parseDds('     A          R MAIN\n     A            AMT            9  2O  1  1\n');
+  // Every numeric var holds an exact Dec now (see src/decimal.js), the
+  // way a real packed/zoned field would -- quantized to its own dec.
   const show = (value, dec, length) =>
-    renderFormat(dds.formats.MAIN, { amt: { type: 'N', length, dec, value } }, {}).fields[0].text;
+    renderFormat(dds.formats.MAIN, { amt: { type: 'N', length, dec, value: Dec.from(value).quantize(dec, 'down') } }, {}).fields[0].text;
 
   assert.equal(show(48.75, 2, 9), '0000048.75');
   assert.equal(show(-48.75, 2, 9), '-000048.75');

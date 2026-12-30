@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { evalExpr, splitAssignment } = require('../src/expr');
+const { Dec } = require('../src/decimal');
 
 test('AND/OR always consume both operands even when the left side short-circuits', () => {
   // Regression test: parseAnd/parseOr used to skip parsing the right
@@ -28,12 +29,14 @@ test('comparison operators', () => {
   assert.equal(evalExpr("'AB' <> 'CD'", ctx), true);
 });
 
+// Numeric literals are exact Dec (see src/decimal.js), so these compare
+// against the result's text form, not a bare JS number.
 test('arithmetic operator precedence', () => {
   const ctx = { vars: {}, indicators: {} };
-  assert.equal(evalExpr('2 + 3 * 4', ctx), 14);
-  assert.equal(evalExpr('(2 + 3) * 4', ctx), 20);
-  assert.equal(evalExpr('10 - 2 - 3', ctx), 5);
-  assert.equal(evalExpr('-5 + 2', ctx), -3);
+  assert.equal(String(evalExpr('2 + 3 * 4', ctx)), '14');
+  assert.equal(String(evalExpr('(2 + 3) * 4', ctx)), '20');
+  assert.equal(String(evalExpr('10 - 2 - 3', ctx)), '5');
+  assert.equal(String(evalExpr('-5 + 2', ctx)), '-3');
 });
 
 test('built-in functions: %TRIM, %LEN, %SUBST', () => {
@@ -99,8 +102,8 @@ test('+ joins two character values, padding included', () => {
   const ctx = { vars: { name: { type: 'A', length: 6, dec: 0, value: 'BOB   ' } }, indicators: {} };
   assert.equal(evalExpr("'ab' + 'cd'", ctx), 'abcd');
   assert.equal(evalExpr("name + 'x'", ctx), 'BOB   x'); // padding is part of the value
-  assert.equal(evalExpr('1 + 2', ctx), 3);
-  assert.equal(evalExpr('7 - 2', ctx), 5);
+  assert.equal(String(evalExpr('1 + 2', ctx)), '3');
+  assert.equal(String(evalExpr('7 - 2', ctx)), '5');
 });
 
 test('text and numbers do not mix in + and -', () => {
@@ -113,8 +116,8 @@ test('text and numbers do not mix in + and -', () => {
 test('negating text is an error, negating a number still works', () => {
   const ctx = { vars: {}, indicators: {} };
   assert.throws(() => evalExpr("-'a'", ctx), /negate text/i);
-  assert.equal(evalExpr('-(2 + 3)', ctx), -5);
-  assert.equal(evalExpr('- -4', ctx), 4);
+  assert.equal(String(evalExpr('-(2 + 3)', ctx)), '-5');
+  assert.equal(String(evalExpr('- -4', ctx)), '4');
 });
 
 // Dividing by zero is an error, not Infinity. (Parity with the Python port.)
@@ -122,22 +125,31 @@ test('division by zero is an error, ordinary division still works', () => {
   const ctx = { vars: {}, indicators: {} };
   assert.throws(() => evalExpr('1 / 0', ctx), /by zero/i);
   assert.throws(() => evalExpr('5 / (2 - 2)', ctx), /by zero/i);
-  assert.equal(evalExpr('7 / 2', ctx), 3.5);
-  assert.equal(evalExpr('0 / 5', ctx), 0);
+  assert.equal(String(evalExpr('7 / 2', ctx)), '3.5');
+  assert.equal(String(evalExpr('0 / 5', ctx)), '0');
 });
 
 // ── built-in functions (parity with the Python port) ────────────────────
 // Every case here is also in python/tests/test_expr.py and tools/parity.
 
 const ev = (src, vars = {}) => evalExpr(src, { vars, indicators: {} });
+// A numeric literal or a BIF result involving one is exact Dec now, not a
+// bare JS number -- compare its text form, which is exact, rather than
+// requiring every "want" in the table below to be a Dec object.
 const eachCase = (cases, vars) => {
-  for (const [src, want] of cases) assert.deepEqual(ev(src, vars), want, src);
+  for (const [src, want] of cases) {
+    const got = ev(src, vars);
+    if (got instanceof Dec) assert.equal(got.toString(), String(want), src);
+    else assert.deepEqual(got, want, src);
+  }
 };
 const fails = (sources, pattern) => {
   for (const src of sources) assert.throws(() => ev(src), pattern, src);
 };
 
 test('numeric built-ins', () => {
+  // Every one of these takes (or produces, for %DEC/%DECH) an exact Dec
+  // now; eachCase compares its text form against the plain number here.
   eachCase([
     ['%abs(-5)', 5], ['%abs(3)', 3], ['%int(7.9)', 7], ['%int(-7.9)', -7],
     ['%inth(7.5)', 8], ['%inth(-7.5)', -8], ["%dec('12.345' : 5 : 2)", 12.34], ["%dech('12.345' : 5 : 2)", 12.35],
@@ -156,11 +168,16 @@ test('text built-ins', () => {
 });
 
 test('%CHAR uses a bare variable\'s declared decimals, an expression does not', () => {
+  // money/whole hold Dec, the way a real packed field would (see
+  // src/decimal.js): a bare number here, e.g. value: 5, doesn't carry
+  // money's declared 2 decimal places, so %char(money + 1) would come out
+  // "6" instead of the correct "6.00" -- an artifact of this fixture, not
+  // of a real program, where such a field is never anything but Dec.
   const vars = {
-    money: { type: 'N', length: 9, dec: 2, value: 5 },
-    whole: { type: 'N', length: 5, dec: 0, value: 5 },
+    money: { type: 'N', length: 9, dec: 2, value: Dec.fromText('5.00') },
+    whole: { type: 'N', length: 5, dec: 0, value: Dec.fromText('5') },
   };
-  eachCase([['%char(money)', '5.00'], ['%char(whole)', '5'], ['%char(money + 1)', '6'], ["%char('x')", 'x'], ['%char(*on)', '1'], ['%char(*off)', '0']], vars);
+  eachCase([['%char(money)', '5.00'], ['%char(whole)', '5'], ['%char(money + 1)', '6.00'], ["%char('x')", 'x'], ['%char(*on)', '1'], ['%char(*off)', '0']], vars);
 });
 
 test('built-ins agree on characters, not bytes or UTF-16 units', () => {
@@ -180,8 +197,16 @@ test('%SUBST clamps instead of failing', () => {
 test('numbers become text in plain decimal, never exponent form', () => {
   eachCase([
     ['%char(0.0000001)', '0.0000001'], ['%char(0.00001234)', '0.00001234'],
-    ['%char(10000000000000000000000)', '10000000000000000000000'], ['%char(123456789012345678)', '123456789012345680'],
-    ['%char(0.1 + 0.2)', '0.30000000000000004'], ['%char(-2.5)', '-2.5'], ['%char(7)', '7'],
+    ['%char(10000000000000000000000)', '10000000000000000000000'],
+    // A numeric literal is exact Dec straight from the source digits
+    // (src/expr.js's tokenizer), not a binary float, so every digit
+    // survives -- unlike the old float64 path, which lost precision
+    // past ~17 significant digits (123456789012345680).
+    ['%char(123456789012345678)', '123456789012345678'],
+    // Same reason 0.1 + 0.2 is exactly 0.3 now, not float's famous
+    // 0.30000000000000004.
+    ['%char(0.1 + 0.2)', '0.3'],
+    ['%char(-2.5)', '-2.5'], ['%char(7)', '7'],
   ]);
 });
 
@@ -194,7 +219,11 @@ test('a position or length that is not a whole number is an error', () => {
 
 test('decimal positions are limited to what RPG allows', () => {
   fails(['%dec(1 : 5 : 64)', '%dec(1 : 5 : -1)', '%dech(1 : 5 : 400)'], /0 to 63/);
-  eachCase([["%dec('12.345' : 5 : 0)", 12], ['%dec(1 : 63 : 63)', 1]]);
+  // %DEC(1:63:63) genuinely has 63 decimal places to show, not a bare "1"
+  // -- that was a float-truncation artifact that dropped the trailing
+  // zeros' scale. (Parity with the Python port, which quantizes the same
+  // way and needs the same widened context to do it.)
+  eachCase([["%dec('12.345' : 5 : 0)", 12], ['%dec(1 : 63 : 63)', `1.${'0'.repeat(63)}`]]);
 });
 
 test('wrong argument counts and unknown functions are errors', () => {
@@ -224,5 +253,7 @@ test('only plain numbers are numbers in arithmetic and ordering too', () => {
   for (const src of ["'0x10' * 1", "'1_000' * 1", "'inf' * 1", "'abc' * 2"]) {
     assert.ok(Number.isNaN(ev(src)), src); // not a number: NaN, never 16 or 1000
   }
+  // '5' and 2 are both exact Dec here (a numeric literal always is now),
+  // so the product is exact Dec too -- eachCase compares its text form.
   eachCase([["'5' * 2", 10], ["' 7 ' * 1", 7], ["'1e2' * 1", 100], ["'0x10' < 20", false], ["'9' < 10", true]]);
 });
