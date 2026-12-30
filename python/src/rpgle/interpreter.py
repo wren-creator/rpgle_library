@@ -44,6 +44,7 @@ import copy
 import math
 import re
 from collections import ChainMap
+from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Callable, Generator, Optional
@@ -55,7 +56,7 @@ from .database import Database
 from .pf import PhysicalFile
 from .prtf import PrintFile
 from .spool import Spool
-from .expr import ArrayVar, Context, Var, as_bool, as_float, as_string, eval_call, eval_expr, resolve_target, split_assignment
+from .expr import ArrayVar, Context, Var, as_bool, as_decimal, as_float, as_string, eval_call, eval_expr, resolve_target, split_assignment
 from .loader import CallError, LoadedProgram, ProgramLoader, program_key
 from .rpgle import DSpec, DsSpec, ParamSpec, ProcSpec, Program, ProtoSpec
 from ._helpers import pad_end_trunc, pad_start_zero
@@ -136,6 +137,13 @@ def _new_ds_array(prog: Program, ds: DsSpec, dds: DDS, pfs, visible: list[DsSpec
     return ArrayVar([{sub.name.lower(): _new_var(sub) for sub in layout} for _ in range(ds.dim)])
 
 
+def _quantize(number: Decimal, dec: int) -> Decimal:
+    """Truncates (no rounding) an exact Decimal to dec decimal places --
+    packed/zoned's assignment rule, applied without ever going through a
+    binary float."""
+    return number.quantize(Decimal(1).scaleb(-dec), rounding=ROUND_DOWN)
+
+
 def _new_var(d: DSpec) -> Any:
     """A fresh variable for a declaration: a Var, or an ArrayVar when it has dim()."""
     if d.dim:
@@ -145,7 +153,14 @@ def _new_var(d: DSpec) -> Any:
         init = d.init.strip("'") if d.init is not None else ""
         value = init[: d.length] if d.kind == "varchar" else pad_end_trunc(init, d.length)
         return Var(type="A", length=d.length, dec=0, value=value, kind=d.kind)
-    return Var(type="N", length=d.length, dec=d.dec, value=float(d.init) if d.init is not None else 0.0)
+    if d.kind in ("bin", "float"):
+        value = float(d.init) if d.init is not None else 0.0
+    else:
+        # Packed/zoned/bindec (and any numeric declaration with no explicit
+        # int/uns/float type): exact decimal, so an INIT literal like
+        # 19.99 keeps every digit instead of picking up binary-float noise.
+        value = _quantize(as_decimal(d.init) if d.init is not None else Decimal(0), d.dec)
+    return Var(type="N", length=d.length, dec=d.dec, value=value, kind=d.kind)
 
 
 def build_vars(
@@ -559,10 +574,13 @@ def _read_value(variables: dict[str, Var], name: str) -> Any:
     return variables[key].value
 
 
-def _numeric_operand(variables: dict[str, Var], operand: str) -> float:
+def _numeric_operand(variables: dict[str, Var], operand: str) -> Any:
+    """A DIV/MVR operand: a literal is a plain float, a variable keeps
+    whatever it's holding (Decimal for packed/zoned, so DIV's quotient and
+    MVR's remainder stay exact when the fields involved are)."""
     if _NUM_LIT_RE.match(operand):
         return float(operand)
-    return as_float(_read_value(variables, operand))
+    return _read_value(variables, operand)
 
 
 def _assign(variables: dict[str, Var], indicators: dict[str, bool], lvalue: str, rvalue: Any) -> None:
@@ -591,15 +609,26 @@ def _store(v: Var, rvalue: Any, name: str = "") -> None:
         v.value = as_string(rvalue)[: v.length]  # no padding: its length is its content
     elif v.type == "A":
         v.value = pad_end_trunc(as_string(rvalue), v.length)
-    else:
+    elif v.kind in ("bin", "float"):
         # Truncate-on-assign (no rounding) -- the real RPG default, and
-        # what DIV/MVR-based modulo relies on for boundedness.
+        # what DIV/MVR-based modulo relies on for boundedness. int/uns are
+        # always 0 decimals here, so this never risks a binary-float cent;
+        # float is a real IEEE-754 binary float and should stay one.
         number = as_float(rvalue)
         if math.isnan(number) or math.isinf(number):
             what = f"{rvalue!r}" if isinstance(rvalue, str) else "that value"
             raise RpgleError(f"{what} is not a number, so it can't be put in the numeric field{' ' + name if name else ''}")
         factor = 10**v.dec
         v.value = math.trunc(number * factor) / factor
+    else:
+        # Packed/zoned/bindec (and any numeric field without an explicit
+        # int/uns/float type): exact decimal truncate-on-assign, never
+        # through a binary float -- see expr.py's as_decimal for why.
+        number = as_decimal(rvalue)
+        if number.is_nan() or number.is_infinite():
+            what = f"{rvalue!r}" if isinstance(rvalue, str) else "that value"
+            raise RpgleError(f"{what} is not a number, so it can't be put in the numeric field{' ' + name if name else ''}")
+        v.value = _quantize(number, v.dec)
 
 
 def _eval_assign(lvalue: str, rvalue_src: str, ctx: Context, variables: Any, indicators: dict[str, bool]) -> None:
@@ -750,8 +779,7 @@ def _typed_subfile_row(fmt: Format, raw: dict[str, str]) -> dict[str, Any]:
             out[f.name] = pad_end_trunc(as_string(raw[f.name]), f.length)
             continue
         text = str(raw[f.name]).strip() or "0"
-        factor = 10 ** (f.dec or 0)
-        out[f.name] = math.trunc(as_float(text) * factor) / factor
+        out[f.name] = _quantize(as_decimal(text), f.dec or 0)
     return out
 
 
@@ -1303,6 +1331,8 @@ class _Runtime:
             elif op == "DIV":
                 f1 = _numeric_operand(variables, instr.factor1)
                 f2 = _numeric_operand(variables, instr.factor2)
+                if isinstance(f1, Decimal) or isinstance(f2, Decimal):
+                    f1, f2 = as_decimal(f1), as_decimal(f2)
                 if f2 == 0:
                     raise RpgleError("DIV: division by zero")
                 quotient = math.trunc(f1 / f2)

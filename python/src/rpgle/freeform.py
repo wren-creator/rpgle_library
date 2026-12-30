@@ -199,11 +199,15 @@ def _parse_type(type_name: str, params: list[str]) -> tuple[int, Optional[int], 
     if t == "ind":
         return 1, None, "ind"
     if t in ("int", "uns"):
-        return {3: 3, 5: 5, 10: 10, 20: 20}.get(num(0), num(0)), 0, ""
+        # "bin": a binary integer, kept as a plain float (always 0 decimals,
+        # well within float64's exact-integer range for any length RPG
+        # allows). Packed/zoned/bindec below are exact fixed-point decimal
+        # and need Decimal, not float -- see expr.py's as_decimal.
+        return {3: 3, 5: 5, 10: 10, 20: 20}.get(num(0), num(0)), 0, "bin"
     if t in ("packed", "zoned", "bindec"):
         return num(0), num(1, 0), ""
     if t == "float":
-        return 20, 10, ""
+        return 20, 10, "float"  # real IEEE-754 binary float: never Decimal
     raise RpgleError(f"type {type_name} is not supported")
 
 
