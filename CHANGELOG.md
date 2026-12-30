@@ -2,6 +2,14 @@
 
 Versions follow [`docs/PUBLISHING.md`](./docs/PUBLISHING.md). Everything below is in the **Python port** unless it says otherwise; the JS and Go ports are unchanged since 1.0.0 (their parity work is listed under "Coming to the JS and Go ports" in the README). See "Status by language" and "Port parity" in the [README](./README.md).
 
+## Unreleased (all three ports)
+
+A patch-level bug fix in each port: no new API, same behavior everywhere, exact decimal instead of binary-float noise.
+
+### Fixed
+
+- Packed/zoned decimal values no longer lose cents to binary-float noise: `p = 0.29; p = p * 100` gave `28.00` instead of `29.00`, `p = 19.99; p = p * 100 / 100` gave `19.98` instead of `19.99`, and `p = 100 - 1176.34` gave `-1076.33` instead of `-1076.34`, because every numeric value went through a native binary float on the way to being stored. The Python port now does packed/zoned/bindec math with `decimal.Decimal`; JS and Go, which have no such built-in type and stay dependency-free by policy (see `docs/PUBLISHING.md`), each got a small exact-decimal type of their own instead, `src/decimal.js` on native `BigInt` and `go/decimal.go` on `math/big.Int`, with every numeric variable in JS and Go routed through it uniformly, since neither port's D-spec parsing distinguishes packed/zoned/binary/float the way Python's does. `%CHAR` of a packed zero also now reads `.00`, not `0.00` (and `-0.01` reads `-.01`), matching how IBM i actually shows it. `tools/parity/check.py` covers the fix with new cases; all three ports agree. Thanks to John Hirst for pointing this out.
+
 ## Unreleased (Python)
 
 A minor release (1.2.0) once published: new DDS keyword support and a new opcode (subfiles and windows, below) are a minor bump under `docs/PUBLISHING.md`'s policy, not a patch.
