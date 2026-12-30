@@ -205,10 +205,12 @@ func TestPlusJoinsTwoCharacterValuesPaddingIncluded(t *testing.T) {
 	if got := mustEval(t, "name + 'x'", ctx); got.Str != "BOB   x" { // padding is part of the value
 		t.Errorf("name + 'x' = %q, want %q", got.Str, "BOB   x")
 	}
-	if got := mustEval(t, "1 + 2", ctx); got.Kind != 'N' || got.Num != 3 {
+	// Numeric literals are exact Dec (see decimal.go), so these compare
+	// via AsFloat() rather than requiring Kind == 'N'.
+	if got := mustEval(t, "1 + 2", ctx); got.AsFloat() != 3 {
 		t.Errorf("1 + 2 = %+v", got)
 	}
-	if got := mustEval(t, "7 - 2", ctx); got.Num != 5 {
+	if got := mustEval(t, "7 - 2", ctx); got.AsFloat() != 5 {
 		t.Errorf("7 - 2 = %+v", got)
 	}
 }
@@ -225,10 +227,10 @@ func TestNegatingTextIsAnErrorNegatingANumberStillWorks(t *testing.T) {
 	if _, err := rpgle.EvalExpr("-'a'", emptyCtx()); err == nil || !strings.Contains(err.Error(), "negate text") {
 		t.Errorf("-'a': want a 'negate text' error, got %v", err)
 	}
-	if got := mustEval(t, "-(2 + 3)", emptyCtx()); got.Num != -5 {
+	if got := mustEval(t, "-(2 + 3)", emptyCtx()); got.AsFloat() != -5 {
 		t.Errorf("-(2 + 3) = %+v", got)
 	}
-	if got := mustEval(t, "- -4", emptyCtx()); got.Num != 4 {
+	if got := mustEval(t, "- -4", emptyCtx()); got.AsFloat() != 4 {
 		t.Errorf("- -4 = %+v", got)
 	}
 }
@@ -240,11 +242,11 @@ func TestDivisionByZeroIsAnErrorOrdinaryDivisionStillWorks(t *testing.T) {
 			t.Errorf("EvalExpr(%q): want a division-by-zero error, got %v", src, err)
 		}
 	}
-	if got := mustEval(t, "7 / 2", emptyCtx()); got.Num != 3.5 {
-		t.Errorf("7 / 2 = %v", got.Num)
+	if got := mustEval(t, "7 / 2", emptyCtx()); got.AsFloat() != 3.5 {
+		t.Errorf("7 / 2 = %v", got.AsFloat())
 	}
-	if got := mustEval(t, "0 / 5", emptyCtx()); got.Num != 0 {
-		t.Errorf("0 / 5 = %v", got.Num)
+	if got := mustEval(t, "0 / 5", emptyCtx()); got.AsFloat() != 0 {
+		t.Errorf("0 / 5 = %v", got.AsFloat())
 	}
 }
 
@@ -270,7 +272,10 @@ func checkCases(t *testing.T, cases []bifCase, vars map[string]*rpgle.Var) {
 		v := evalVars(t, c.src, vars)
 		switch w := c.want.(type) {
 		case float64:
-			if v.Kind != 'N' || v.Num != w {
+			// Every one of these takes (or produces, for %DEC/%DECH) an
+			// exact Dec now; compare via AsFloat() rather than requiring
+			// Kind == 'N'.
+			if (v.Kind != 'N' && v.Kind != 'D') || v.AsFloat() != w {
 				t.Errorf("%s = %+v, want %v", c.src, v, w)
 			}
 		case string:
@@ -316,12 +321,16 @@ func TestTextBuiltIns(t *testing.T) {
 }
 
 func TestCharUsesABareVariablesDeclaredDecimalsAnExpressionDoesNot(t *testing.T) {
+	moneyDec, _ := rpgle.DecFromText("5.00")
+	wholeDec, _ := rpgle.DecFromText("5")
 	vars := map[string]*rpgle.Var{
-		"money": {Type: 'N', Length: 9, Dec: 2, Value: rpgle.NumberValue(5)},
-		"whole": {Type: 'N', Length: 5, Dec: 0, Value: rpgle.NumberValue(5)},
+		"money": {Type: 'N', Length: 9, Dec: 2, Value: rpgle.DecValue(moneyDec)},
+		"whole": {Type: 'N', Length: 5, Dec: 0, Value: rpgle.DecValue(wholeDec)},
 	}
 	checkCases(t, []bifCase{
-		{"%char(money)", "5.00"}, {"%char(whole)", "5"}, {"%char(money + 1)", "6"}, {"%char('x')", "x"},
+		// money + 1 stays exact decimal, so it keeps money's 2 decimal
+		// places ("6.00"), not a bare "6" -- parity with the Python/JS ports.
+		{"%char(money)", "5.00"}, {"%char(whole)", "5"}, {"%char(money + 1)", "6.00"}, {"%char('x')", "x"},
 		{"%char(*on)", "1"}, {"%char(*off)", "0"},
 	}, vars)
 }
@@ -343,8 +352,10 @@ func TestSubstClampsInsteadOfFailing(t *testing.T) {
 func TestNumbersBecomeTextInPlainDecimalNeverExponentForm(t *testing.T) {
 	checkCases(t, []bifCase{
 		{"%char(0.0000001)", "0.0000001"}, {"%char(0.00001234)", "0.00001234"},
-		{"%char(10000000000000000000000)", "10000000000000000000000"}, {"%char(123456789012345678)", "123456789012345680"},
-		{"%char(0.1 + 0.2)", "0.30000000000000004"}, {"%char(-2.5)", "-2.5"}, {"%char(7)", "7"},
+		// Exact decimal (see decimal.go): no binary-float noise, so these
+		// read back exactly what was typed, not the nearest float64.
+		{"%char(10000000000000000000000)", "10000000000000000000000"}, {"%char(123456789012345678)", "123456789012345678"},
+		{"%char(0.1 + 0.2)", "0.3"}, {"%char(-2.5)", "-2.5"}, {"%char(7)", "7"},
 	}, nil)
 }
 

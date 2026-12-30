@@ -218,7 +218,11 @@ func TestNumericFieldWithDecimalsShowsItsDecimalPoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	show := func(value float64, dec, length int) string {
-		vars := map[string]*rpgle.Var{"amt": {Type: 'N', Length: length, Dec: dec, Value: rpgle.NumberValue(value)}}
+		d, err := rpgle.DecFromFloat(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vars := map[string]*rpgle.Var{"amt": {Type: 'N', Length: length, Dec: dec, Value: rpgle.DecValue(d.Quantize(dec, "down"))}}
 		return rpgle.RenderFormat(dds.Formats["MAIN"], vars, map[string]bool{}).Fields[0].Text
 	}
 	cases := []struct {

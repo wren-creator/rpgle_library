@@ -24,22 +24,33 @@ import (
 // evaluates the right-hand side to a Value.
 
 // Value is a small tagged union: RPG expressions can yield a number, a
-// string, or a boolean (from a comparison/logical result or an
-// indicator). Using a tagged struct instead of `any` keeps the hot
-// comparison/arithmetic paths allocation-free and switch-based.
+// string, a boolean (from a comparison/logical result or an
+// indicator), or an exact decimal (see decimal.go -- every packed/
+// zoned/bindec field, and any numeric literal, holds one of these
+// rather than a plain float64, so RPG's exact fixed-point math never
+// passes through a binary float). Using a tagged struct instead of
+// `any` keeps the hot comparison/arithmetic paths allocation-free and
+// switch-based for the 'N'/'S'/'B' cases; 'D' carries a *Dec since Dec
+// itself holds a *big.Int.
 type Value struct {
-	Kind byte // 'N' number, 'S' string, 'B' bool
+	Kind byte // 'N' number, 'S' string, 'B' bool, 'D' exact decimal
 	Num  float64
 	Str  string
 	Bool bool
+	Dec  *Dec
 }
 
 func NumberValue(n float64) Value { return Value{Kind: 'N', Num: n} }
 func StringValue(s string) Value  { return Value{Kind: 'S', Str: s} }
 func BoolValue(b bool) Value      { return Value{Kind: 'B', Bool: b} }
+func DecValue(d Dec) Value        { return Value{Kind: 'D', Dec: &d} }
 
 // AsBool mirrors JS's Boolean(x) coercion used throughout the source
-// interpreter (Boolean(0)/Boolean(”) are false, everything else true).
+// interpreter (Boolean(0)/Boolean(”) are false, everything else true),
+// except a Dec, where JS's Boolean(obj) is always true for any object
+// and so can't be reused: a bare numeric expression used as a
+// condition (IF amt, with no comparison) is true exactly when amt is
+// nonzero.
 func (v Value) AsBool() bool {
 	switch v.Kind {
 	case 'B':
@@ -48,6 +59,8 @@ func (v Value) AsBool() bool {
 		return v.Num != 0
 	case 'S':
 		return v.Str != ""
+	case 'D':
+		return !v.Dec.IsZero()
 	}
 	return false
 }
@@ -60,6 +73,8 @@ func (v Value) AsFloat() float64 {
 	switch v.Kind {
 	case 'N':
 		return v.Num
+	case 'D':
+		return v.Dec.Float64()
 	case 'B':
 		if v.Bool {
 			return 1
@@ -113,6 +128,8 @@ func (v Value) AsString() string {
 		return v.Str
 	case 'N':
 		return formatNumberForString(v.Num)
+	case 'D':
+		return v.Dec.String() // already exact decimal text, trailing zeros and all
 	case 'B':
 		if v.Bool {
 			return "true"
@@ -144,14 +161,26 @@ func trimBlanks(s string) string {
 }
 
 func valuesEqual(a, b Value) bool {
+	if a.Kind == 'S' || b.Kind == 'S' {
+		if a.Kind == 'S' && b.Kind == 'S' {
+			return trimBlanks(a.Str) == trimBlanks(b.Str)
+		}
+		return false
+	}
+	if a.Kind == 'D' || b.Kind == 'D' {
+		da, errA := DecFrom(a)
+		db, errB := DecFrom(b)
+		if errA == nil && errB == nil {
+			return da.Cmp(db) == 0 // exact: never rounds either side
+		}
+		return a.AsFloat() == b.AsFloat() // NaN propagates: NaN == anything is false
+	}
 	if a.Kind != b.Kind {
 		return false
 	}
 	switch a.Kind {
 	case 'N':
 		return a.Num == b.Num
-	case 'S':
-		return trimBlanks(a.Str) == trimBlanks(b.Str)
 	case 'B':
 		return a.Bool == b.Bool
 	}
@@ -161,6 +190,13 @@ func valuesEqual(a, b Value) bool {
 func valueLess(a, b Value) bool {
 	if a.Kind == 'S' && b.Kind == 'S' {
 		return trimBlanks(a.Str) < trimBlanks(b.Str)
+	}
+	if (a.Kind == 'D' || b.Kind == 'D') && a.Kind != 'S' && b.Kind != 'S' {
+		da, errA := DecFrom(a)
+		db, errB := DecFrom(b)
+		if errA == nil && errB == nil {
+			return da.Cmp(db) < 0
+		}
 	}
 	return a.AsFloat() < b.AsFloat()
 }
@@ -191,7 +227,7 @@ const (
 type token struct {
 	typ tokenType
 	str string
-	num float64
+	dec Dec
 }
 
 func isSpaceRune(c rune) bool {
@@ -230,11 +266,16 @@ func tokenize(src string) ([]token, error) {
 				sb.WriteRune(r[j])
 				j++
 			}
-			f, err := strconv.ParseFloat(sb.String(), 64)
+			// Decimal straight from the source digits, not float: a literal
+			// like 0.29 needs to be exact from the start, not just at the
+			// point it's finally stored, or `0.29 * 100` (no variable
+			// involved at all, so there's nothing for assign() to recover
+			// exactness from) stays truncated to 28.99.
+			d, err := DecFromText(sb.String())
 			if err != nil {
 				return nil, fmt.Errorf("invalid number in RPG expression: %q", sb.String())
 			}
-			tokens = append(tokens, token{typ: tokNumber, num: f})
+			tokens = append(tokens, token{typ: tokNumber, dec: d})
 			i = j
 			continue
 		}
@@ -448,6 +489,19 @@ func (p *exprParser) parseAdditive() (Value, error) {
 			}
 			return Value{}, fmt.Errorf("can't use %s between text and a number, or - between two texts", op)
 		}
+		if v.Kind == 'D' || rhs.Kind == 'D' {
+			// Exact decimal math -- never through a binary float, which is
+			// what lost a cent on cases like 100 - 1176.34. Strings are
+			// filtered out above, so these never fail to coerce.
+			a, _ := DecFrom(v)
+			b, _ := DecFrom(rhs)
+			if op == "+" {
+				v = DecValue(a.Add(b))
+			} else {
+				v = DecValue(a.Sub(b))
+			}
+			continue
+		}
 		if op == "+" {
 			v = NumberValue(v.AsFloat() + rhs.AsFloat())
 		} else {
@@ -472,6 +526,25 @@ func (p *exprParser) parseTerm() (Value, error) {
 		if err != nil {
 			return Value{}, err
 		}
+		if v.Kind == 'D' || rhs.Kind == 'D' {
+			a, errA := DecFrom(v)
+			b, errB := DecFrom(rhs)
+			if errA == nil && errB == nil {
+				if op == "*" {
+					v = DecValue(a.Mul(b))
+				} else {
+					result, divErr := a.Div(b)
+					if divErr != nil {
+						return Value{}, fmt.Errorf("division by zero")
+					}
+					v = DecValue(result)
+				}
+				continue
+			}
+			// Either side is text that isn't a number at all (e.g.
+			// '0x10' * 1) -- the old NaN-propagating float path below, not
+			// a hard error, for parity with that case.
+		}
 		if op == "/" && rhs.AsFloat() == 0 {
 			return Value{}, fmt.Errorf("division by zero")
 		}
@@ -495,6 +568,9 @@ func (p *exprParser) parseUnary() (Value, error) {
 		if v.Kind == 'S' {
 			return Value{}, fmt.Errorf("can't negate text")
 		}
+		if v.Kind == 'D' {
+			return DecValue(v.Dec.Neg()), nil
+		}
 		return NumberValue(-v.AsFloat()), nil
 	}
 	return p.parsePrimary()
@@ -511,7 +587,7 @@ func (p *exprParser) parsePrimary() (Value, error) {
 	}
 	switch t.typ {
 	case tokNumber:
-		return NumberValue(t.num), nil
+		return DecValue(t.dec), nil
 	case tokString:
 		return StringValue(t.str), nil
 	case tokIndicatorOrConst:
