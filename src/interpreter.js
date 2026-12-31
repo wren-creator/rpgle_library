@@ -15,8 +15,8 @@
  * subset this library implements, and what's explicitly out of
  * scope): EVAL, IF/ELSE/ENDIF, DOW/ENDDO, LEAVE, SELECT/WHEN/OTHER/
  * ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, ADD/SUB/MULT, Z-ADD,
- * SETON/SETOF, RETURN. Expression evaluation (arithmetic, comparisons,
- * %TRIM/%LEN/%SUBST) lives in expr.js.
+ * SETON/SETOF, DSPLY, RETURN. Expression evaluation (arithmetic,
+ * comparisons, %TRIM/%LEN/%SUBST) lives in expr.js.
  *
  * DIV/MVR (not EVAL-expression division) is the classic RPG idiom for
  * modulo: RPG has no %REM until well past V4R3, and relying on
@@ -226,6 +226,10 @@ function compile(statements) {
         instrs.push({ op: stmt.op, indHi: stmt.indHi, indLo: stmt.indLo, indEq: stmt.indEq });
         break;
 
+      case 'DSPLY':
+        instrs.push({ op: 'DSPLY', factor2: stmt.factor2, result: stmt.result });
+        break;
+
       case 'RETURN':
         instrs.push({ op: 'RETURN' });
         break;
@@ -280,6 +284,24 @@ function readValue(vars, name) {
   const key = name.trim().toLowerCase();
   if (!(key in vars)) throw new Error(`Unknown RPG variable: ${name}`);
   return vars[key].value;
+}
+
+// DSPLY's factor2: a quoted literal, a bare numeric literal, or a field
+// (character or numeric) to show. A field is rendered the way %CHAR would
+// show it (no leading zero before the decimal point, no zero/blank padding
+// to the field's declared width) rather than the way a DDS screen field is,
+// since a program message is free text on a line, not a fixed-width screen
+// position.
+function dsplyText(vars, operand, ctx) {
+  if (!operand) return '';
+  const op = operand.trim();
+  if (op.startsWith("'") && op.endsWith("'") && op.length >= 2) return op.slice(1, -1);
+  if (/^-?\d+(\.\d+)?$/.test(op)) return op;
+  const key = op.toLowerCase();
+  if (!(key in vars)) throw new Error(`Unknown RPG variable: ${operand}`);
+  const v = vars[key];
+  if (v.type === 'A') return asString(v.value);
+  return evalExpr(`%CHAR(${op})`, ctx);
 }
 
 function assign(vars, indicators, lvalue, rvalue) {
@@ -487,6 +509,20 @@ function* runProgram(rpgAst, ddsFormats, options = {}) {
           if (!ind) continue;
           if (/^LR$/i.test(ind)) indicators.LR = on;
           else indicators[ind] = on;
+        }
+        pc++;
+        break;
+      }
+
+      case 'DSPLY': {
+        const text = dsplyText(vars, instr.factor2, ctx);
+        const resultKey = instr.result ? instr.result.trim().toLowerCase() : null;
+        const length = resultKey ? vars[resultKey].length : null;
+        const resume = (yield { message: text, responseField: instr.result, length }) || {};
+        if (instr.result && resume.values && instr.result in resume.values) {
+          let typed = resume.values[instr.result];
+          if (vars[resultKey].type === 'N' && String(typed).trim() === '') typed = '0';
+          assign(vars, indicators, instr.result, typed);
         }
         pc++;
         break;

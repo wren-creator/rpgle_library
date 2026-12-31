@@ -470,6 +470,9 @@ def compile_program(statements) -> Compiled:
         elif op in ("SETON", "SETOF"):
             instrs.append(Instr(op=op, ind_hi=stmt.ind_hi, ind_lo=stmt.ind_lo, ind_eq=stmt.ind_eq))
 
+        elif op == "DSPLY":
+            instrs.append(Instr(op="DSPLY", factor2=stmt.factor2, result=stmt.result))
+
         elif op == "RETURN":
             instrs.append(Instr(op="RETURN", expr=stmt.expr))
 
@@ -591,6 +594,30 @@ def _numeric_operand(variables: dict[str, Var], operand: str) -> Any:
     if _NUM_LIT_RE.match(operand):
         return float(operand)
     return _read_value(variables, operand)
+
+
+def _dsply_text(variables: dict[str, Var], operand: Optional[str], ctx: Context) -> str:
+    """DSPLY's factor2: a quoted literal, a bare numeric literal, or a
+    field (character or numeric) to show. A field is rendered the way
+    %CHAR would show it (no leading zero before the decimal point, no
+    zero or blank padding to the field's declared width) rather than
+    the way a DDS screen field is, since a program message is free text
+    on a line, not a fixed-width screen position.
+    """
+    if not operand:
+        return ""
+    op = operand.strip()
+    if op[:1] == "'" and op[-1:] == "'" and len(op) >= 2:
+        return op[1:-1]
+    if _NUM_LIT_RE.match(op):
+        return op
+    key = op.lower()
+    if key not in variables:
+        raise RpgleError(f"Unknown RPG variable: {operand}")
+    v = variables[key]
+    if v.type == "A":
+        return as_string(v.value)
+    return eval_expr(f"%CHAR({op})", ctx)
 
 
 def _assign(variables: dict[str, Var], indicators: dict[str, bool], lvalue: str, rvalue: Any) -> None:
@@ -892,6 +919,23 @@ class ScreenData:
 
 
 @dataclass
+class DsplyData:
+    """What the interpreter sends when the program hits DSPLY: a program
+    message, not a DDS record format, so it has no format name, fields
+    or keys of its own, just text to show and, if the classic result
+    column named one, a field the operator may type a reply into.
+    Resume the same way as EXFMT, through Resume.values keyed by
+    response_field; leaving that key out of values (or sending no Resume
+    at all) leaves the field exactly as it was, the same rule EXFMT's
+    own per-field resume loop already follows.
+    """
+
+    message: str
+    response_field: Optional[str] = None
+    length: Optional[int] = None
+
+
+@dataclass
 class Resume:
     """What the caller sends back to unblock the interpreter after
     EXFMT -- equivalent to the argument passed to the JS generator's
@@ -917,7 +961,7 @@ def run_program(
     max_steps: int = 0,
     system_programs: Optional[dict[str, Callable[[list], None]]] = None,
     open_hook: Optional[Callable[[str, str], PhysicalFile]] = None,
-) -> Generator[ScreenData, Optional[Resume], None]:
+) -> Generator[ScreenData | DsplyData, Optional[Resume], None]:
     """Runs the program. Yields a ScreenData on every EXFMT; resume
     with .send(Resume(key, values)) where key is whatever function key
     the caller recognizes (matched against the format's own
@@ -1189,7 +1233,7 @@ class _Runtime:
             "call it with CALLP instead"
         )
 
-    def call_program(self, target: str, args: list, lenient_ref: bool = False) -> Generator[ScreenData, Optional[Resume], bool]:
+    def call_program(self, target: str, args: list, lenient_ref: bool = False) -> Generator[ScreenData | DsplyData, Optional[Resume], bool]:
         """Calls another program by name and returns whether it ended with
         *INLR on. Raises CallError if the call can't be made (the CALL's
         error indicator catches that); anything raised while the called
@@ -1236,7 +1280,7 @@ class _Runtime:
             calls.retained[key] = inst
         return last_record
 
-    def call_stmt(self, name: str, args: list) -> Generator[ScreenData, Optional[Resume], Any]:
+    def call_stmt(self, name: str, args: list) -> Generator[ScreenData | DsplyData, Optional[Resume], Any]:
         """Calls a procedure as a statement (CALLP). Screens it shows
         reach the caller of run_program, same as the main line's.
         """
@@ -1247,7 +1291,7 @@ class _Runtime:
             raise RpgleError(f"{proc.name}: calls nested too deeply") from None
         return self._result(proc, value) if proc.returns is not None and value is not None else None
 
-    def exec(self, frame: _Frame) -> Generator[ScreenData, Optional[Resume], Any]:
+    def exec(self, frame: _Frame) -> Generator[ScreenData | DsplyData, Optional[Resume], Any]:
         """Runs one frame to its RETURN (or its end). Yields a ScreenData
         at every EXFMT. The generator's return value is the RETURN value.
         """
@@ -1377,6 +1421,18 @@ class _Runtime:
                     if not ind:
                         continue
                     indicators["LR" if ind.upper() == "LR" else ind] = on
+                pc += 1
+
+            elif op == "DSPLY":
+                text = _dsply_text(variables, instr.factor2, ctx)
+                result_key = instr.result.lower() if instr.result else None
+                length = variables[result_key].length if result_key else None
+                resume = yield DsplyData(message=text, response_field=instr.result, length=length)
+                if instr.result and resume and resume.values and instr.result in resume.values:
+                    typed = resume.values[instr.result]
+                    if variables[result_key].type == "N" and not str(typed).strip():
+                        typed = "0"
+                    _assign(variables, indicators, instr.result, typed)
                 pc += 1
 
             elif op == "EXFMT":
@@ -1589,7 +1645,7 @@ def _run_program(
     max_steps: int = 0,
     system_programs: Optional[dict[str, Callable[[list], None]]] = None,
     open_hook: Optional[Callable[[str, str], PhysicalFile]] = None,
-) -> Generator[ScreenData, Optional[Resume], None]:
+) -> Generator[ScreenData | DsplyData, Optional[Resume], None]:
     prtfs = spool.load_defs(prog) if spool is not None else {}
     variables = build_vars(prog, dds, pfs, prtfs)
     indicators: dict[str, bool] = {}

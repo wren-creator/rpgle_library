@@ -24,7 +24,7 @@ import (
 // subset this library implements, and what's explicitly out of
 // scope): EVAL, IF/ELSE/ENDIF, DOW/ENDDO, LEAVE, SELECT/WHEN/OTHER/
 // ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, ADD/SUB/MULT, Z-ADD,
-// SETON/SETOF, RETURN.
+// SETON/SETOF, DSPLY, RETURN.
 
 // Var is one program variable's current type/length/value.
 type Var struct {
@@ -348,6 +348,9 @@ func Compile(statements []Statement) (*Compiled, error) {
 		case "SETON", "SETOF":
 			instrs = append(instrs, instr{Op: stmt.Op, IndHi: stmt.IndHi, IndLo: stmt.IndLo, IndEq: stmt.IndEq})
 
+		case "DSPLY":
+			instrs = append(instrs, instr{Op: "DSPLY", Factor2: stmt.Factor2, Result: stmt.Result})
+
 		case "RETURN":
 			instrs = append(instrs, instr{Op: "RETURN"})
 
@@ -398,6 +401,38 @@ func readValue(vars map[string]*Var, name string) (Value, error) {
 		return Value{}, fmt.Errorf("unknown RPG variable: %s", name)
 	}
 	return v.Value, nil
+}
+
+// dsplyText reads DSPLY's factor2: a quoted literal, a bare numeric
+// literal, or a field (character or numeric) to show. A field is
+// rendered the way %CHAR would show it (no leading zero before the
+// decimal point, no zero/blank padding to the field's declared width)
+// rather than the way a DDS screen field is, since a program message is
+// free text on a line, not a fixed-width screen position.
+func dsplyText(vars map[string]*Var, operand string, ctx *Context) (string, error) {
+	if operand == "" {
+		return "", nil
+	}
+	op := strings.TrimSpace(operand)
+	if strings.HasPrefix(op, "'") && strings.HasSuffix(op, "'") && len(op) >= 2 {
+		return op[1 : len(op)-1], nil
+	}
+	if numLitRe.MatchString(op) {
+		return op, nil
+	}
+	key := strings.ToLower(op)
+	v, ok := vars[key]
+	if !ok {
+		return "", fmt.Errorf("unknown RPG variable: %s", operand)
+	}
+	if v.Type == 'A' {
+		return v.Value.text()
+	}
+	result, err := EvalExpr(fmt.Sprintf("%%CHAR(%s)", op), ctx)
+	if err != nil {
+		return "", err
+	}
+	return result.text()
 }
 
 // numericOperand reads a DIV/MVR factor as an exact Dec -- every numeric
@@ -604,6 +639,23 @@ type ScreenData struct {
 	// NumericFields names the input fields that hold numbers, so a front end
 	// can refuse letters as they are typed, as a real terminal would.
 	NumericFields []string
+	// Dsply is set instead of the fields above when this "screen" is really
+	// a DSPLY program message, not a DDS record format -- FormatName, Fields
+	// and the rest stay at their zero value. See DsplyData.
+	Dsply *DsplyData
+}
+
+// DsplyData is what Dsply, not nil, means on a ScreenData: a program
+// message, not a DDS record format, so it carries only the text to show
+// and, if the classic result column named one, a field the operator may
+// type a reply into. Resume the same way as EXFMT, through Resume.Values
+// keyed by ResponseField; leaving that key out of Values leaves the field
+// exactly as it was, the same rule EXFMT's own per-field resume loop
+// already follows.
+type DsplyData struct {
+	Message       string
+	ResponseField string
+	Length        int
 }
 
 // Resume is what the caller sends back to unblock the interpreter
@@ -870,6 +922,31 @@ func (r *Runner) execute(prog *Program, dds *DDS, opts RunOptions) {
 					indicators["LR"] = on
 				} else {
 					indicators[ind] = on
+				}
+			}
+			pc++
+
+		case "DSPLY":
+			text, err := dsplyText(vars, in.Factor2, ctx)
+			if err != nil {
+				r.doneCh <- err
+				return
+			}
+			length := 0
+			if in.Result != "" {
+				length = vars[strings.ToLower(in.Result)].Length
+			}
+			r.screenCh <- ScreenData{Dsply: &DsplyData{Message: text, ResponseField: in.Result, Length: length}}
+			resume := <-r.resumeCh
+			if in.Result != "" && resume.Values != nil {
+				if v, ok := resume.Values[in.Result]; ok {
+					if vars[strings.ToLower(in.Result)].Type == 'N' && strings.TrimSpace(v) == "" {
+						v = "0"
+					}
+					if err := assign(vars, indicators, in.Result, StringValue(v)); err != nil {
+						r.doneCh <- err
+						return
+					}
 				}
 			}
 			pc++

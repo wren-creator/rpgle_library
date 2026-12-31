@@ -178,7 +178,7 @@ evalExpr("%TRIM('  hi  ')", { vars: {}, indicators: {} });   // 'hi'
 | Fixed-form RPG IV | Yes | |
 | Free-form RPG IV (`**FREE`): `dcl-s`/`dcl-c`/`dcl-f`, `if`/`elseif`, `dow`/`dou`/`for`, `select`, `iter`/`leave`, `+=`, `NOT`, `ind`, `dcl-ds`, `clear`, `dcl-proc`/`dcl-pi`, `callp`, arrays | Python only | See [`docs/LANGUAGE.md`](./docs/LANGUAGE.md) |
 | `EVAL`, `IF`/`ELSE`/`ENDIF`, `DOW`/`ENDDO`/`LEAVE`, `SELECT`/`WHEN`/`OTHER`/`ENDSL` | Yes | |
-| `EXSR`/`BEGSR`/`ENDSR`, `EXFMT`, `DIV`/`MVR`, `ADD`/`SUB`/`MULT`, `Z-ADD`, `SETON`/`SETOF`, `RETURN` | Yes | |
+| `EXSR`/`BEGSR`/`ENDSR`, `EXFMT`, `DIV`/`MVR`, `ADD`/`SUB`/`MULT`, `Z-ADD`, `SETON`/`SETOF`, `DSPLY`, `RETURN` | Yes | |
 | Standalone D-spec fields (`S`), `INZ` | Yes | |
 | Data structures, `LIKE`, prototypes | Free-form, Python only | |
 | Arrays (`dim`), `%elem`, `%lookup`, `sorta`, arrays of data structures | Free-form, Python only | Fixed-form `DIM` raises an error |

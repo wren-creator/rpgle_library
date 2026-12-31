@@ -29,6 +29,7 @@ from .expr import ArrayVar, Context, Var, as_bool, as_float, as_string, eval_exp
 from .interpreter import (
     Compiled,
     Cursor,
+    DsplyData,
     Instr,
     RenderedField,
     RenderResult,
@@ -109,6 +110,7 @@ __all__ = [
     "Cursor",
     "RenderResult",
     "ScreenData",
+    "DsplyData",
     "Resume",
     "SubfileRow",
     "SubfileScreen",

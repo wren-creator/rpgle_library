@@ -68,6 +68,16 @@ Real RPG's `EXFMT` is "write a format to the screen, then read it back" in one i
 
 Either way, the shape is the same plain data — no terminal protocol is involved. `fields` is what to display; `inputMap` says which screen rows are typeable and what variable each one feeds; `keys` maps recognized function keys (`F3`, etc.) to the response indicator that key turns on, straight from the format's own `CFnn`/`CAnn` DDS keywords.
 
+## The DSPLY Yield/Resume Contract
+
+`DSPLY` is a program message, not a DDS record format — real RPG shows it on the message line and, if a response field was named, waits for a reply. This library gives it its own yielded shape rather than forcing it into `ScreenData`, since it has no format name, fields or keys of its own:
+
+- **JS**: hitting `DSPLY` `yield`s `{ message, responseField, length }` and blocks until the caller calls `.next({ values })` (no `key`, since a program message has no function keys).
+- **Python**: `yield`s a `DsplyData(message, response_field, length)`; resume the same way as `EXFMT`, with `gen.send(Resume(key="ENTER", values={...}))` (`key` is ignored).
+- **Go**: `ScreenData.Dsply` is set (and `FormatName`/`Fields`/the rest stay at their zero value) instead of a channel of its own; resume with `Next(&Resume{Values: ...})`.
+
+`message` is factor 2 rendered the way `%CHAR` would show it (no leading zero before the decimal point, no padding to a field's declared width), since a program message is free text on a line, not a fixed-width screen position. `response_field`/`responseField`/`ResponseField` is the classic result column's field name, or empty/`nil` if `DSPLY` didn't have one, in which case there is nothing to resume with beyond unblocking the generator. Leaving the response field's name out of the resume's `values` (or sending no resume at all) leaves the field exactly as it was, the same rule `EXFMT`'s own per-field resume loop already follows; a blank reply to a numeric response field reads as zero, same as every other input field.
+
 ## Supported Opcodes
 
 | Opcode | Phase semantics | Example |
@@ -82,6 +92,7 @@ Either way, the shape is the same plain data — no terminal protocol is involve
 | `ADD` / `SUB` / `MULT` | Classic fixed-column arithmetic: `result = factor1 +/-/* factor2`; a blank factor1 means "use the result field's own current value" (accumulate) | `bal ADD amt newbal` |
 | `Z-ADD` | Classic fixed-column assignment: `result = factor2`, no factor1 | `Z-ADD 0 total` |
 | `SETON` / `SETOF` | Turns on (or off) up to three indicators named in the resulting-indicator columns, or `*INLR` via the literal `LR` in any of them | `SETON LR` |
+| `DSPLY` | Shows factor 2 as a program message and, if the result column named a field, waits for a reply — see above | `DSPLY 'Continue?' ans` |
 | `RETURN` | Ends the program (or the procedure, in free-form) | `RETURN` |
 | `ELSEIF` / `DOU` / `FOR` / `ITER` / `ENDFOR` | Free-form control flow, also reachable as fixed-form opcodes except `FOR`, which is free-form only | `FOR i = 1 TO 10` |
 | `CHAIN` `SETLL` `SETGT` `READ` `READE` `READP` `READPE` `WRITE` `UPDATE` `DELETE` | DISK file access (all ports) and printing (Python port), see "DISK Files" and "Printer Files" | `custno CHAIN CUSTMAST 71` |
@@ -91,7 +102,7 @@ Either way, the shape is the same plain data — no terminal protocol is involve
 | `CALLP` | Free-form procedure and program calls | `callp total(a : b)` |
 | `CLEAR` / `SORTA` | Blank or zero a variable, array or data structure; sort an array | `clear cust` |
 
-Anything else throws `Unsupported RPG opcode` at compile time, or `Unimplemented RPG instruction` at run time if it somehow got past compile. **Not supported at all:** `CALLB`, `MOVE`/`MOVEL`, `DSPLY`, `MONITOR`, `OPEN`/`CLOSE`, `TEST*`, `LOOKUP`, `XFOOT`, `SCAN`/`SUBST`/`CAT` (use the built-in functions).
+Anything else throws `Unsupported RPG opcode` at compile time, or `Unimplemented RPG instruction` at run time if it somehow got past compile. **Not supported at all:** `CALLB`, `MOVE`/`MOVEL`, `MONITOR`, `OPEN`/`CLOSE`, `TEST*`, `LOOKUP`, `XFOOT`, `SCAN`/`SUBST`/`CAT` (use the built-in functions).
 
 ## Free-Form RPG
 
@@ -515,7 +526,7 @@ Nothing here is an oversight: each is documented where it matters, and each is a
 
 - **Whole areas:** system APIs, CL, data areas and data queues, job and spool-queue behavior, ILE binding and service programs (`extproc`), activation groups, commitment control, SQL (`EXEC SQL`).
 - **Source forms:** O-specs and program-described files, mixed fixed-and-free source, `/IF` conditions other than `DEFINED`, `**CTDATA` compile-time arrays.
-- **Language:** `MONITOR`/`ON-ERROR` and `%ERROR`, the `(E)` opcode extender, `DSPLY`, date, time and timestamp types, pointers, `%EDITC`/`%EDITW`/`%XLATE`, `*OMIT`, `%PARMS`, procedures taking data structures as parameters, arrays inside data structures.
+- **Language:** `MONITOR`/`ON-ERROR` and `%ERROR`, the `(E)` opcode extender, free-form `dsply` (fixed-form `DSPLY` is supported), date, time and timestamp types, pointers, `%EDITC`/`%EDITW`/`%XLATE`, `*OMIT`, `%PARMS`, procedures taking data structures as parameters, arrays inside data structures.
 - **Files:** subfiles and windows in display DDS, DDS keyword continuation lines, OR'd and multi-line indicator conditions, `DESCEND` keys, choosing or renaming individual fields on a logical file, `READC`.
 - **Printing:** overprinting (`SPACEA(0)`), `DATE`/`TIME`/`USER`/`SYSNAME` fields, `EDTWRD`, edit codes outside the supported set, barcodes.
 - **The JS and Go ports** have none of the rest of the Python runtime (free-form, includes, calls, printing, arrays, data structures, procedures). See the root README's "Status by language".
