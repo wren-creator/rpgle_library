@@ -48,6 +48,21 @@ function ddsLine(kind = '', name = '', length = '', dtype = '', dec = '', keywor
   return done(b);
 }
 
+// One display-file DDS line, dds.js's own column layout (row 39-41, col
+// 42-44, usage 38) -- ddsLine above has no row/col, so it can't place a
+// field dds.js will actually render; use this one for WORKSTN fixtures.
+function dspfLine(kind = '', name = '', length = '', dtype = '', dec = '', usage = '', row = '', col = '') {
+  const b = blank('A');
+  put(b, 17, kind); put(b, 19, name);
+  if (length !== '') put(b, 30, String(length).padStart(5));
+  put(b, 35, dtype);
+  if (dec !== '') put(b, 36, String(dec).padStart(2));
+  put(b, 38, usage);
+  if (row !== '') put(b, 39, String(row).padStart(3));
+  if (col !== '') put(b, 42, String(col).padStart(3));
+  return done(b);
+}
+
 const dds = (...lines) => lines.join('\n') + '\n';
 
-module.exports = { fspec, cspec, dspec, ddsLine, dds };
+module.exports = { fspec, cspec, dspec, ddsLine, dspfLine, dds };

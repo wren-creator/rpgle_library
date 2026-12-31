@@ -19,7 +19,8 @@ Supported opcode subset (see docs/LANGUAGE.md for the full RPGLE
 subset this library implements, and what's explicitly out of scope):
 EVAL, IF/ELSEIF/ELSE/ENDIF, DOW, DOU, FOR, ITER, LEAVE,
 SELECT/WHEN/OTHER/ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, RETURN,
-CALLP and procedures, CALL/PARM/PLIST between programs, CLEAR, SORTA,
+ADD/SUB/MULT, Z-ADD, SETON/SETOF, CALLP and procedures, CALL/PARM/PLIST
+between programs, CLEAR, SORTA,
 and the file opcodes (CHAIN, SETLL, SETGT, READ, READE, READP, READPE,
 WRITE, UPDATE, DELETE, plus KLIST/KFLD) which live in fileops.py and
 cover DISK and PRINTER files. Expression evaluation, the built-in
@@ -459,6 +460,15 @@ def compile_program(statements) -> Compiled:
 
         elif op == "MVR":
             instrs.append(Instr(op="MVR", result=stmt.result))
+
+        elif op in ("ADD", "SUB", "MULT"):
+            instrs.append(Instr(op=op, factor1=stmt.factor1, factor2=stmt.factor2, result=stmt.result))
+
+        elif op == "Z-ADD":
+            instrs.append(Instr(op="Z-ADD", factor2=stmt.factor2, result=stmt.result))
+
+        elif op in ("SETON", "SETOF"):
+            instrs.append(Instr(op=op, ind_hi=stmt.ind_hi, ind_lo=stmt.ind_lo, ind_eq=stmt.ind_eq))
 
         elif op == "RETURN":
             instrs.append(Instr(op="RETURN", expr=stmt.expr))
@@ -1342,6 +1352,31 @@ class _Runtime:
 
             elif op == "MVR":
                 _assign(variables, indicators, instr.result, last_div_remainder)
+                pc += 1
+
+            elif op in ("ADD", "SUB", "MULT"):
+                # A blank factor1 means "accumulate into the result field"
+                # (classic RPG: RESULT = RESULT +/-/* FACTOR2).
+                f1 = _numeric_operand(variables, instr.factor1) if instr.factor1 else _read_value(variables, instr.result)
+                f2 = _numeric_operand(variables, instr.factor2)
+                if isinstance(f1, Decimal) or isinstance(f2, Decimal):
+                    f1, f2 = as_decimal(f1), as_decimal(f2)
+                else:
+                    f1, f2 = as_float(f1), as_float(f2)
+                value = f1 + f2 if op == "ADD" else f1 - f2 if op == "SUB" else f1 * f2
+                _assign(variables, indicators, instr.result, value)
+                pc += 1
+
+            elif op == "Z-ADD":
+                _assign(variables, indicators, instr.result, _numeric_operand(variables, instr.factor2))
+                pc += 1
+
+            elif op in ("SETON", "SETOF"):
+                on = op == "SETON"
+                for ind in (instr.ind_hi, instr.ind_lo, instr.ind_eq):
+                    if not ind:
+                        continue
+                    indicators["LR" if ind.upper() == "LR" else ind] = on
                 pc += 1
 
             elif op == "EXFMT":

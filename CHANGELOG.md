@@ -4,6 +4,10 @@ Versions follow [`docs/PUBLISHING.md`](./docs/PUBLISHING.md). Everything below i
 
 ## Unreleased (all three ports)
 
+### Added
+
+- Four classic fixed-form opcodes, in all three ports: `ADD`/`SUB`/`MULT` (`result = factor1 +/-/* factor2`, or, with factor1 left blank, `result = result +/-/* factor2` — the classic accumulate idiom), `Z-ADD` (`result = factor2`, no factor1), and `SETON`/`SETOF` (turns on or off up to three indicators named in the resulting-indicator columns, or `*INLR` via the literal `LR` in any of them). They reuse the same factor1/factor2/result parsing `DIV`/`MVR` already had, and the same type-aware truncate-on-assign logic (exact decimal for packed/zoned, binary float for int/uns/float) every other assignment already used, so packed/zoned fields keep their precision through them the same way the fix below made them keep it through `EVAL`. Requested by a user testing their own RPG programs against this library and the real PUB400 IBM i system side by side. `MOVE`/`MOVEL` and `DSPLY`, the other two they asked for, are a separate, harder follow-up: unlike these, they don't decimal-align the way `EVAL` does, and are being verified against PUB400 before landing.
+
 A patch-level bug fix in each port: no new API, same behavior everywhere, exact decimal instead of binary-float noise.
 
 ### Fixed

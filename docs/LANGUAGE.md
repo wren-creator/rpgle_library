@@ -79,6 +79,9 @@ Either way, the shape is the same plain data — no terminal protocol is involve
 | `BEGSR` / `ENDSR` / `EXSR` | Subroutine definition, return, call (its own tiny call stack) | `EXSR BUILDLOC` |
 | `EXFMT` | Write-then-read a DDS record format — see above | `EXFMT MAIN` |
 | `DIV` / `MVR` | Classic fixed-column integer divide, then remainder-of-last-DIV | `seed DIV 9973 quot` then `MVR seed` |
+| `ADD` / `SUB` / `MULT` | Classic fixed-column arithmetic: `result = factor1 +/-/* factor2`; a blank factor1 means "use the result field's own current value" (accumulate) | `bal ADD amt newbal` |
+| `Z-ADD` | Classic fixed-column assignment: `result = factor2`, no factor1 | `Z-ADD 0 total` |
+| `SETON` / `SETOF` | Turns on (or off) up to three indicators named in the resulting-indicator columns, or `*INLR` via the literal `LR` in any of them | `SETON LR` |
 | `RETURN` | Ends the program (or the procedure, in free-form) | `RETURN` |
 | `ELSEIF` / `DOU` / `FOR` / `ITER` / `ENDFOR` | Free-form control flow, also reachable as fixed-form opcodes except `FOR`, which is free-form only | `FOR i = 1 TO 10` |
 | `CHAIN` `SETLL` `SETGT` `READ` `READE` `READP` `READPE` `WRITE` `UPDATE` `DELETE` | DISK file access (all ports) and printing (Python port), see "DISK Files" and "Printer Files" | `custno CHAIN CUSTMAST 71` |
@@ -88,7 +91,7 @@ Either way, the shape is the same plain data — no terminal protocol is involve
 | `CALLP` | Free-form procedure and program calls | `callp total(a : b)` |
 | `CLEAR` / `SORTA` | Blank or zero a variable, array or data structure; sort an array | `clear cust` |
 
-Anything else throws `Unsupported RPG opcode` at compile time, or `Unimplemented RPG instruction` at run time if it somehow got past compile. **Not supported at all:** `CALLB`, `MOVE`/`MOVEL`, `Z-ADD`, `ADD`/`SUB`/`MULT` and the other classic arithmetic opcodes (use `EVAL`), `DSPLY`, `MONITOR`, `OPEN`/`CLOSE`, `TEST*`, `LOOKUP`, `XFOOT`, `SCAN`/`SUBST`/`CAT` (use the built-in functions).
+Anything else throws `Unsupported RPG opcode` at compile time, or `Unimplemented RPG instruction` at run time if it somehow got past compile. **Not supported at all:** `CALLB`, `MOVE`/`MOVEL`, `DSPLY`, `MONITOR`, `OPEN`/`CLOSE`, `TEST*`, `LOOKUP`, `XFOOT`, `SCAN`/`SUBST`/`CAT` (use the built-in functions).
 
 ## Free-Form RPG
 

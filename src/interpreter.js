@@ -14,9 +14,9 @@
  * Supported opcode subset (see docs/LANGUAGE.md for the full RPGLE
  * subset this library implements, and what's explicitly out of
  * scope): EVAL, IF/ELSE/ENDIF, DOW/ENDDO, LEAVE, SELECT/WHEN/OTHER/
- * ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, RETURN. Expression
- * evaluation (arithmetic, comparisons, %TRIM/%LEN/%SUBST) lives in
- * expr.js.
+ * ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, ADD/SUB/MULT, Z-ADD,
+ * SETON/SETOF, RETURN. Expression evaluation (arithmetic, comparisons,
+ * %TRIM/%LEN/%SUBST) lives in expr.js.
  *
  * DIV/MVR (not EVAL-expression division) is the classic RPG idiom for
  * modulo: RPG has no %REM until well past V4R3, and relying on
@@ -209,6 +209,21 @@ function compile(statements) {
         break;
       case 'MVR':
         instrs.push({ op: 'MVR', result: stmt.result });
+        break;
+
+      case 'ADD':
+      case 'SUB':
+      case 'MULT':
+        instrs.push({ op: stmt.op, factor1: stmt.factor1, factor2: stmt.factor2, result: stmt.result });
+        break;
+
+      case 'Z-ADD':
+        instrs.push({ op: 'Z-ADD', factor2: stmt.factor2, result: stmt.result });
+        break;
+
+      case 'SETON':
+      case 'SETOF':
+        instrs.push({ op: stmt.op, indHi: stmt.indHi, indLo: stmt.indLo, indEq: stmt.indEq });
         break;
 
       case 'RETURN':
@@ -442,6 +457,40 @@ function* runProgram(rpgAst, ddsFormats, options = {}) {
         assign(vars, indicators, instr.result, lastDiv.remainder);
         pc++;
         break;
+
+      case 'ADD':
+      case 'SUB':
+      case 'MULT': {
+        // A blank factor1 means "accumulate into the result field"
+        // (classic RPG: RESULT = RESULT +/-/* FACTOR2).
+        const f1 = instr.factor1
+          ? (/^-?\d+(\.\d+)?$/.test(instr.factor1) ? Dec.fromText(instr.factor1) : readValue(vars, instr.factor1))
+          : readValue(vars, instr.result);
+        const f2 = /^-?\d+(\.\d+)?$/.test(instr.factor2) ? Dec.fromText(instr.factor2) : readValue(vars, instr.factor2);
+        const value = instr.op === 'ADD' ? f1.add(f2) : instr.op === 'SUB' ? f1.sub(f2) : f1.mul(f2);
+        assign(vars, indicators, instr.result, value);
+        pc++;
+        break;
+      }
+
+      case 'Z-ADD': {
+        const f2 = /^-?\d+(\.\d+)?$/.test(instr.factor2) ? Dec.fromText(instr.factor2) : readValue(vars, instr.factor2);
+        assign(vars, indicators, instr.result, f2);
+        pc++;
+        break;
+      }
+
+      case 'SETON':
+      case 'SETOF': {
+        const on = instr.op === 'SETON';
+        for (const ind of [instr.indHi, instr.indLo, instr.indEq]) {
+          if (!ind) continue;
+          if (/^LR$/i.test(ind)) indicators.LR = on;
+          else indicators[ind] = on;
+        }
+        pc++;
+        break;
+      }
 
       case 'EXFMT': {
         // RPG is case-insensitive: EXFMT main finds the format DDS calls MAIN.

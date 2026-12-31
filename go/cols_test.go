@@ -104,3 +104,28 @@ func ddsLine(kind, name, length, dtype, dec, keywords string) string {
 }
 
 func ddsText(lines ...string) string { return strings.Join(lines, "\n") + "\n" }
+
+// dspfLine builds one display-file DDS line, dds.go's own column layout
+// (row 39-41, col 42-44, usage 38) -- ddsLine above has no row/col, so it
+// can't place a field dds.go will actually render; use this one for
+// WORKSTN fixtures. length, dec, row and col are "" when absent.
+func dspfLine(kind, name, length, dtype, dec, usage, row, col string) string {
+	b := blankSpec('A')
+	b = putAt(b, 17, kind)
+	b = putAt(b, 19, name)
+	if length != "" {
+		b = putAt(b, 30, fmt.Sprintf("%5s", length))
+	}
+	b = putAt(b, 35, dtype)
+	if dec != "" {
+		b = putAt(b, 36, fmt.Sprintf("%2s", dec))
+	}
+	b = putAt(b, 38, usage)
+	if row != "" {
+		b = putAt(b, 39, fmt.Sprintf("%3s", row))
+	}
+	if col != "" {
+		b = putAt(b, 42, fmt.Sprintf("%3s", col))
+	}
+	return finish(b)
+}

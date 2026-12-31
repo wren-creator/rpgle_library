@@ -23,7 +23,8 @@ import (
 // Supported opcode subset (see docs/LANGUAGE.md for the full RPGLE
 // subset this library implements, and what's explicitly out of
 // scope): EVAL, IF/ELSE/ENDIF, DOW/ENDDO, LEAVE, SELECT/WHEN/OTHER/
-// ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, RETURN.
+// ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, ADD/SUB/MULT, Z-ADD,
+// SETON/SETOF, RETURN.
 
 // Var is one program variable's current type/length/value.
 type Var struct {
@@ -337,6 +338,15 @@ func Compile(statements []Statement) (*Compiled, error) {
 
 		case "MVR":
 			instrs = append(instrs, instr{Op: "MVR", Result: stmt.Result})
+
+		case "ADD", "SUB", "MULT":
+			instrs = append(instrs, instr{Op: stmt.Op, Factor1: stmt.Factor1, Factor2: stmt.Factor2, Result: stmt.Result})
+
+		case "Z-ADD":
+			instrs = append(instrs, instr{Op: "Z-ADD", Factor2: stmt.Factor2, Result: stmt.Result})
+
+		case "SETON", "SETOF":
+			instrs = append(instrs, instr{Op: stmt.Op, IndHi: stmt.IndHi, IndLo: stmt.IndLo, IndEq: stmt.IndEq})
 
 		case "RETURN":
 			instrs = append(instrs, instr{Op: "RETURN"})
@@ -798,6 +808,69 @@ func (r *Runner) execute(prog *Program, dds *DDS, opts RunOptions) {
 			if err := assign(vars, indicators, in.Result, DecValue(lastDivRemainder)); err != nil {
 				r.doneCh <- err
 				return
+			}
+			pc++
+
+		case "ADD", "SUB", "MULT":
+			// A blank factor1 means "accumulate into the result field"
+			// (classic RPG: RESULT = RESULT +/-/* FACTOR2).
+			var f1 Dec
+			var err error
+			if in.Factor1 != "" {
+				f1, err = numericOperand(vars, in.Factor1)
+			} else {
+				var v Value
+				if v, err = readValue(vars, in.Result); err == nil {
+					f1, err = DecFrom(v)
+				}
+			}
+			if err != nil {
+				r.doneCh <- err
+				return
+			}
+			f2, err := numericOperand(vars, in.Factor2)
+			if err != nil {
+				r.doneCh <- err
+				return
+			}
+			var value Dec
+			switch in.Op {
+			case "ADD":
+				value = f1.Add(f2)
+			case "SUB":
+				value = f1.Sub(f2)
+			default:
+				value = f1.Mul(f2)
+			}
+			if err := assign(vars, indicators, in.Result, DecValue(value)); err != nil {
+				r.doneCh <- err
+				return
+			}
+			pc++
+
+		case "Z-ADD":
+			f2, err := numericOperand(vars, in.Factor2)
+			if err != nil {
+				r.doneCh <- err
+				return
+			}
+			if err := assign(vars, indicators, in.Result, DecValue(f2)); err != nil {
+				r.doneCh <- err
+				return
+			}
+			pc++
+
+		case "SETON", "SETOF":
+			on := in.Op == "SETON"
+			for _, ind := range []string{in.IndHi, in.IndLo, in.IndEq} {
+				if ind == "" {
+					continue
+				}
+				if strings.EqualFold(ind, "LR") {
+					indicators["LR"] = on
+				} else {
+					indicators[ind] = on
+				}
 			}
 			pc++
 
