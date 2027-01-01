@@ -19,7 +19,8 @@ Supported opcode subset (see docs/LANGUAGE.md for the full RPGLE
 subset this library implements, and what's explicitly out of scope):
 EVAL, IF/ELSEIF/ELSE/ENDIF, DOW, DOU, FOR, ITER, LEAVE,
 SELECT/WHEN/OTHER/ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, RETURN,
-CALLP and procedures, CALL/PARM/PLIST between programs, CLEAR, SORTA,
+ADD/SUB/MULT, Z-ADD, MOVE/MOVEL, SETON/SETOF, DSPLY, CALLP and procedures,
+CALL/PARM/PLIST between programs, CLEAR, SORTA,
 and the file opcodes (CHAIN, SETLL, SETGT, READ, READE, READP, READPE,
 WRITE, UPDATE, DELETE, plus KLIST/KFLD) which live in fileops.py and
 cover DISK and PRINTER files. Expression evaluation, the built-in
@@ -460,6 +461,21 @@ def compile_program(statements) -> Compiled:
         elif op == "MVR":
             instrs.append(Instr(op="MVR", result=stmt.result))
 
+        elif op in ("ADD", "SUB", "MULT"):
+            instrs.append(Instr(op=op, factor1=stmt.factor1, factor2=stmt.factor2, result=stmt.result))
+
+        elif op == "Z-ADD":
+            instrs.append(Instr(op="Z-ADD", factor2=stmt.factor2, result=stmt.result))
+
+        elif op in ("MOVE", "MOVEL"):
+            instrs.append(Instr(op=op, factor2=stmt.factor2, result=stmt.result))
+
+        elif op in ("SETON", "SETOF"):
+            instrs.append(Instr(op=op, ind_hi=stmt.ind_hi, ind_lo=stmt.ind_lo, ind_eq=stmt.ind_eq))
+
+        elif op == "DSPLY":
+            instrs.append(Instr(op="DSPLY", factor2=stmt.factor2, result=stmt.result))
+
         elif op == "RETURN":
             instrs.append(Instr(op="RETURN", expr=stmt.expr))
 
@@ -581,6 +597,113 @@ def _numeric_operand(variables: dict[str, Var], operand: str) -> Any:
     if _NUM_LIT_RE.match(operand):
         return float(operand)
     return _read_value(variables, operand)
+
+
+def _move_text_operand(variables: dict[str, Var], operand: str) -> str:
+    """factor 2 of a MOVE/MOVEL targeting a character result, as the raw
+    characters that move: a quoted literal's contents, a character
+    variable's current (already fixed-width) value, or -- for a numeric
+    literal or variable -- its digit string, sign and decimal point
+    dropped the same way a numeric result's factor 2 is read."""
+    op = operand.strip()
+    if op[:1] == "'" and op[-1:] == "'" and len(op) >= 2:
+        return op[1:-1]
+    key = op.lower()
+    if key in variables:
+        v = variables[key]
+        if v.type == "A":
+            return as_string(v.value)
+        digits, _ = _move_numeric_operand(variables, operand)
+        return digits
+    if _NUM_LIT_RE.match(op):
+        return op.lstrip("-").replace(".", "")
+    raise RpgleError(f"Unknown RPG variable: {operand}")
+
+
+def _move_numeric_operand(variables: dict[str, Var], operand: str) -> tuple[str, bool]:
+    """factor 2 of a MOVE/MOVEL targeting a numeric result: its unsigned
+    digit string (the decimal point isn't part of it -- MOVE/MOVEL shifts
+    digit positions, not decimal-aligned magnitudes) and whether it's
+    negative. A quoted literal or character variable supplies its
+    characters directly, digit or not -- the same classic-RPG idiom
+    DSPLY and friends don't need, but MOVE/MOVEL's factor 2 always could."""
+    op = operand.strip()
+    if op[:1] == "'" and op[-1:] == "'" and len(op) >= 2:
+        return op[1:-1], False
+    if _NUM_LIT_RE.match(op):
+        return op.lstrip("-").replace(".", ""), op.startswith("-")
+    key = op.lower()
+    if key not in variables:
+        raise RpgleError(f"Unknown RPG variable: {operand}")
+    v = variables[key]
+    if v.type == "A":
+        return as_string(v.value), False
+    value = as_decimal(v.value)
+    digits = str(int(abs(value) * (10**v.dec))).zfill(v.length)[-v.length :]
+    return digits, value < 0
+
+
+def _move(variables: dict[str, Var], factor2: str, result: str, left: bool) -> None:
+    """Classic fixed-column MOVE (`left=False`) / MOVEL (`left=True`):
+    factor 2's characters, or for a numeric result its unsigned digit
+    string, overwrite as many of the result field's positions as factor
+    2 has -- left-adjusted for MOVEL, right-adjusted for MOVE. Positions
+    factor 2 doesn't reach keep the result's own prior content: neither
+    opcode blank- or zero-fills. A numeric result's sign changes only
+    when the move replaces every one of its digit positions (factor 2
+    has at least as many digits as the result); otherwise the result
+    keeps whatever sign it already had.
+    """
+    key = result.strip().lower()
+    v = variables.get(key)
+    if v is None:
+        raise RpgleError(f"Unknown RPG variable on assignment: {result}")
+
+    if v.type == "A":
+        width = v.length
+        old = pad_end_trunc(as_string(v.value), width)
+        src = _move_text_operand(variables, factor2)
+        n = min(len(src), width)
+        new = src[:n] + old[n:width] if left else old[: width - n] + src[len(src) - n :]
+        v.value = new[: v.length] if v.kind == "varchar" else new
+        return
+
+    old_value = as_decimal(v.value)
+    old_digits = str(int(abs(old_value) * (10**v.dec))).zfill(v.length)[-v.length :]
+    src_digits, src_negative = _move_numeric_operand(variables, factor2)
+
+    n = min(len(src_digits), v.length)
+    whole_field = len(src_digits) >= v.length
+    new_digits = src_digits[:n] + old_digits[n : v.length] if left else old_digits[: v.length - n] + src_digits[len(src_digits) - n :]
+
+    magnitude = Decimal(new_digits).scaleb(-v.dec)
+    negative = src_negative if whole_field else old_value < 0
+    result_value = -magnitude if negative and magnitude != 0 else magnitude
+    v.value = float(result_value) if v.kind in ("bin", "float") else _quantize(result_value, v.dec)
+
+
+def _dsply_text(variables: dict[str, Var], operand: Optional[str], ctx: Context) -> str:
+    """DSPLY's factor2: a quoted literal, a bare numeric literal, or a
+    field (character or numeric) to show. A field is rendered the way
+    %CHAR would show it (no leading zero before the decimal point, no
+    zero or blank padding to the field's declared width) rather than
+    the way a DDS screen field is, since a program message is free text
+    on a line, not a fixed-width screen position.
+    """
+    if not operand:
+        return ""
+    op = operand.strip()
+    if op[:1] == "'" and op[-1:] == "'" and len(op) >= 2:
+        return op[1:-1]
+    if _NUM_LIT_RE.match(op):
+        return op
+    key = op.lower()
+    if key not in variables:
+        raise RpgleError(f"Unknown RPG variable: {operand}")
+    v = variables[key]
+    if v.type == "A":
+        return as_string(v.value)
+    return eval_expr(f"%CHAR({op})", ctx)
 
 
 def _assign(variables: dict[str, Var], indicators: dict[str, bool], lvalue: str, rvalue: Any) -> None:
@@ -882,6 +1005,23 @@ class ScreenData:
 
 
 @dataclass
+class DsplyData:
+    """What the interpreter sends when the program hits DSPLY: a program
+    message, not a DDS record format, so it has no format name, fields
+    or keys of its own, just text to show and, if the classic result
+    column named one, a field the operator may type a reply into.
+    Resume the same way as EXFMT, through Resume.values keyed by
+    response_field; leaving that key out of values (or sending no Resume
+    at all) leaves the field exactly as it was, the same rule EXFMT's
+    own per-field resume loop already follows.
+    """
+
+    message: str
+    response_field: Optional[str] = None
+    length: Optional[int] = None
+
+
+@dataclass
 class Resume:
     """What the caller sends back to unblock the interpreter after
     EXFMT -- equivalent to the argument passed to the JS generator's
@@ -907,7 +1047,7 @@ def run_program(
     max_steps: int = 0,
     system_programs: Optional[dict[str, Callable[[list], None]]] = None,
     open_hook: Optional[Callable[[str, str], PhysicalFile]] = None,
-) -> Generator[ScreenData, Optional[Resume], None]:
+) -> Generator[ScreenData | DsplyData, Optional[Resume], None]:
     """Runs the program. Yields a ScreenData on every EXFMT; resume
     with .send(Resume(key, values)) where key is whatever function key
     the caller recognizes (matched against the format's own
@@ -1179,7 +1319,7 @@ class _Runtime:
             "call it with CALLP instead"
         )
 
-    def call_program(self, target: str, args: list, lenient_ref: bool = False) -> Generator[ScreenData, Optional[Resume], bool]:
+    def call_program(self, target: str, args: list, lenient_ref: bool = False) -> Generator[ScreenData | DsplyData, Optional[Resume], bool]:
         """Calls another program by name and returns whether it ended with
         *INLR on. Raises CallError if the call can't be made (the CALL's
         error indicator catches that); anything raised while the called
@@ -1226,7 +1366,7 @@ class _Runtime:
             calls.retained[key] = inst
         return last_record
 
-    def call_stmt(self, name: str, args: list) -> Generator[ScreenData, Optional[Resume], Any]:
+    def call_stmt(self, name: str, args: list) -> Generator[ScreenData | DsplyData, Optional[Resume], Any]:
         """Calls a procedure as a statement (CALLP). Screens it shows
         reach the caller of run_program, same as the main line's.
         """
@@ -1237,7 +1377,7 @@ class _Runtime:
             raise RpgleError(f"{proc.name}: calls nested too deeply") from None
         return self._result(proc, value) if proc.returns is not None and value is not None else None
 
-    def exec(self, frame: _Frame) -> Generator[ScreenData, Optional[Resume], Any]:
+    def exec(self, frame: _Frame) -> Generator[ScreenData | DsplyData, Optional[Resume], Any]:
         """Runs one frame to its RETURN (or its end). Yields a ScreenData
         at every EXFMT. The generator's return value is the RETURN value.
         """
@@ -1342,6 +1482,47 @@ class _Runtime:
 
             elif op == "MVR":
                 _assign(variables, indicators, instr.result, last_div_remainder)
+                pc += 1
+
+            elif op in ("ADD", "SUB", "MULT"):
+                # A blank factor1 means "accumulate into the result field"
+                # (classic RPG: RESULT = RESULT +/-/* FACTOR2).
+                f1 = _numeric_operand(variables, instr.factor1) if instr.factor1 else _read_value(variables, instr.result)
+                f2 = _numeric_operand(variables, instr.factor2)
+                if isinstance(f1, Decimal) or isinstance(f2, Decimal):
+                    f1, f2 = as_decimal(f1), as_decimal(f2)
+                else:
+                    f1, f2 = as_float(f1), as_float(f2)
+                value = f1 + f2 if op == "ADD" else f1 - f2 if op == "SUB" else f1 * f2
+                _assign(variables, indicators, instr.result, value)
+                pc += 1
+
+            elif op == "Z-ADD":
+                _assign(variables, indicators, instr.result, _numeric_operand(variables, instr.factor2))
+                pc += 1
+
+            elif op in ("MOVE", "MOVEL"):
+                _move(variables, instr.factor2, instr.result, left=(op == "MOVEL"))
+                pc += 1
+
+            elif op in ("SETON", "SETOF"):
+                on = op == "SETON"
+                for ind in (instr.ind_hi, instr.ind_lo, instr.ind_eq):
+                    if not ind:
+                        continue
+                    indicators["LR" if ind.upper() == "LR" else ind] = on
+                pc += 1
+
+            elif op == "DSPLY":
+                text = _dsply_text(variables, instr.factor2, ctx)
+                result_key = instr.result.lower() if instr.result else None
+                length = variables[result_key].length if result_key else None
+                resume = yield DsplyData(message=text, response_field=instr.result, length=length)
+                if instr.result and resume and resume.values and instr.result in resume.values:
+                    typed = resume.values[instr.result]
+                    if variables[result_key].type == "N" and not str(typed).strip():
+                        typed = "0"
+                    _assign(variables, indicators, instr.result, typed)
                 pc += 1
 
             elif op == "EXFMT":
@@ -1554,7 +1735,7 @@ def _run_program(
     max_steps: int = 0,
     system_programs: Optional[dict[str, Callable[[list], None]]] = None,
     open_hook: Optional[Callable[[str, str], PhysicalFile]] = None,
-) -> Generator[ScreenData, Optional[Resume], None]:
+) -> Generator[ScreenData | DsplyData, Optional[Resume], None]:
     prtfs = spool.load_defs(prog) if spool is not None else {}
     variables = build_vars(prog, dds, pfs, prtfs)
     indicators: dict[str, bool] = {}

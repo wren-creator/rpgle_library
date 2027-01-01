@@ -57,7 +57,7 @@ _SIMPLE = {"else", "endif", "enddo", "endfor", "select", "other", "endsl", "ends
 _UNSUPPORTED = {
     "monitor": "MONITOR/ON-ERROR is not supported",
     "call": "CALL is not supported",
-    "dsply": "DSPLY is not supported",
+    "dsply": "free-form DSPLY is not supported (fixed-form DSPLY is)",
     "reset": "RESET is not supported",
     "eval-corr": "EVAL-CORR is not supported",
 }

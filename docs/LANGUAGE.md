@@ -68,6 +68,16 @@ Real RPG's `EXFMT` is "write a format to the screen, then read it back" in one i
 
 Either way, the shape is the same plain data — no terminal protocol is involved. `fields` is what to display; `inputMap` says which screen rows are typeable and what variable each one feeds; `keys` maps recognized function keys (`F3`, etc.) to the response indicator that key turns on, straight from the format's own `CFnn`/`CAnn` DDS keywords.
 
+## The DSPLY Yield/Resume Contract
+
+`DSPLY` is a program message, not a DDS record format — real RPG shows it on the message line and, if a response field was named, waits for a reply. This library gives it its own yielded shape rather than forcing it into `ScreenData`, since it has no format name, fields or keys of its own:
+
+- **JS**: hitting `DSPLY` `yield`s `{ message, responseField, length }` and blocks until the caller calls `.next({ values })` (no `key`, since a program message has no function keys).
+- **Python**: `yield`s a `DsplyData(message, response_field, length)`; resume the same way as `EXFMT`, with `gen.send(Resume(key="ENTER", values={...}))` (`key` is ignored).
+- **Go**: `ScreenData.Dsply` is set (and `FormatName`/`Fields`/the rest stay at their zero value) instead of a channel of its own; resume with `Next(&Resume{Values: ...})`.
+
+`message` is factor 2 rendered the way `%CHAR` would show it (no leading zero before the decimal point, no padding to a field's declared width), since a program message is free text on a line, not a fixed-width screen position. `response_field`/`responseField`/`ResponseField` is the classic result column's field name, or empty/`nil` if `DSPLY` didn't have one, in which case there is nothing to resume with beyond unblocking the generator. Leaving the response field's name out of the resume's `values` (or sending no resume at all) leaves the field exactly as it was, the same rule `EXFMT`'s own per-field resume loop already follows; a blank reply to a numeric response field reads as zero, same as every other input field.
+
 ## Supported Opcodes
 
 | Opcode | Phase semantics | Example |
@@ -79,6 +89,11 @@ Either way, the shape is the same plain data — no terminal protocol is involve
 | `BEGSR` / `ENDSR` / `EXSR` | Subroutine definition, return, call (its own tiny call stack) | `EXSR BUILDLOC` |
 | `EXFMT` | Write-then-read a DDS record format — see above | `EXFMT MAIN` |
 | `DIV` / `MVR` | Classic fixed-column integer divide, then remainder-of-last-DIV | `seed DIV 9973 quot` then `MVR seed` |
+| `ADD` / `SUB` / `MULT` | Classic fixed-column arithmetic: `result = factor1 +/-/* factor2`; a blank factor1 means "use the result field's own current value" (accumulate) | `bal ADD amt newbal` |
+| `Z-ADD` | Classic fixed-column assignment: `result = factor2`, no factor1 | `Z-ADD 0 total` |
+| `MOVE` / `MOVEL` | Classic fixed-column digit/character shifting: factor 2 overwrites as many of the result's positions as it has — right-adjusted for `MOVE`, left-adjusted for `MOVEL` — leaving any positions it doesn't reach at their prior content (neither blank- nor zero-fills); a numeric result's sign only changes when the move replaces every one of its digit positions, and the decimal point plays no part in a numeric move at all — see below | `MOVEL 'AB' name` |
+| `SETON` / `SETOF` | Turns on (or off) up to three indicators named in the resulting-indicator columns, or `*INLR` via the literal `LR` in any of them | `SETON LR` |
+| `DSPLY` | Shows factor 2 as a program message and, if the result column named a field, waits for a reply — see above | `DSPLY 'Continue?' ans` |
 | `RETURN` | Ends the program (or the procedure, in free-form) | `RETURN` |
 | `ELSEIF` / `DOU` / `FOR` / `ITER` / `ENDFOR` | Free-form control flow, also reachable as fixed-form opcodes except `FOR`, which is free-form only | `FOR i = 1 TO 10` |
 | `CHAIN` `SETLL` `SETGT` `READ` `READE` `READP` `READPE` `WRITE` `UPDATE` `DELETE` | DISK file access (all ports) and printing (Python port), see "DISK Files" and "Printer Files" | `custno CHAIN CUSTMAST 71` |
@@ -88,7 +103,16 @@ Either way, the shape is the same plain data — no terminal protocol is involve
 | `CALLP` | Free-form procedure and program calls | `callp total(a : b)` |
 | `CLEAR` / `SORTA` | Blank or zero a variable, array or data structure; sort an array | `clear cust` |
 
-Anything else throws `Unsupported RPG opcode` at compile time, or `Unimplemented RPG instruction` at run time if it somehow got past compile. **Not supported at all:** `CALLB`, `MOVE`/`MOVEL`, `Z-ADD`, `ADD`/`SUB`/`MULT` and the other classic arithmetic opcodes (use `EVAL`), `DSPLY`, `MONITOR`, `OPEN`/`CLOSE`, `TEST*`, `LOOKUP`, `XFOOT`, `SCAN`/`SUBST`/`CAT` (use the built-in functions).
+Anything else throws `Unsupported RPG opcode` at compile time, or `Unimplemented RPG instruction` at run time if it somehow got past compile. **Not supported at all:** `CALLB`, `MONITOR`, `OPEN`/`CLOSE`, `TEST*`, `LOOKUP`, `XFOOT`, `SCAN`/`SUBST`/`CAT` (use the built-in functions).
+
+## MOVE/MOVEL
+
+These are pure digit/character shifts, not assignments with conversion: they never blank- or zero-fill, and a numeric move ignores the decimal point entirely, shifting digit positions instead of decimal-aligned magnitudes. Verified against a real PUB400.com IBM i (V7R5M0, `CRTBNDRPG`), not assumed from documentation alone — see the test suites' `test_move.py`/`move.test.js`/`move_test.go` for the exact program and its DSPPFM-read-back result.
+
+- **Character result:** `MOVEL` copies factor 2's characters into the result's left-most positions; `MOVE` copies them into its right-most positions. Either way, positions factor 2 doesn't reach keep whatever the result already held — `MOVEL 'AB' name` on a 10A `name` holding `'XXXXXXXXXX'` leaves `'ABXXXXXXXX'`, not `'AB        '`. A factor 2 longer than the result is truncated from the end that would overflow (its right end for `MOVEL`, its left end for `MOVE`).
+- **Numeric result:** the same left/right-adjusted overwrite happens to the result's *unsigned digit string*, not its decimal value — `MOVEL 67` into a 7,2 field holding `123.45` (digit string `0012345`) overwrites the left-most two digits, giving `6712345`, i.e. `67123.45`, not `67.45`.
+- **Sign:** a numeric result's sign changes only when the move replaces every one of its digit positions (factor 2 has at least as many digits as the result); otherwise the result keeps the sign it already had. `MOVEL -12` into a 5,0 field holding `99999` only replaces 2 of 5 digits, so the result is `12999` (positive), not `-12999`.
+- Factor 2 can be a quoted literal, a numeric literal, or a field of either kind; moving between character and numeric is supported (a character factor 2 supplies its own characters as the "digit string", and vice versa), though this is a rare pairing in practice.
 
 ## Free-Form RPG
 
@@ -512,7 +536,7 @@ Nothing here is an oversight: each is documented where it matters, and each is a
 
 - **Whole areas:** system APIs, CL, data areas and data queues, job and spool-queue behavior, ILE binding and service programs (`extproc`), activation groups, commitment control, SQL (`EXEC SQL`).
 - **Source forms:** O-specs and program-described files, mixed fixed-and-free source, `/IF` conditions other than `DEFINED`, `**CTDATA` compile-time arrays.
-- **Language:** `MONITOR`/`ON-ERROR` and `%ERROR`, the `(E)` opcode extender, `DSPLY`, date, time and timestamp types, pointers, `%EDITC`/`%EDITW`/`%XLATE`, `*OMIT`, `%PARMS`, procedures taking data structures as parameters, arrays inside data structures.
+- **Language:** `MONITOR`/`ON-ERROR` and `%ERROR`, the `(E)` opcode extender, free-form `dsply` (fixed-form `DSPLY` is supported), date, time and timestamp types, pointers, `%EDITC`/`%EDITW`/`%XLATE`, `*OMIT`, `%PARMS`, procedures taking data structures as parameters, arrays inside data structures.
 - **Files:** subfiles and windows in display DDS, DDS keyword continuation lines, OR'd and multi-line indicator conditions, `DESCEND` keys, choosing or renaming individual fields on a logical file, `READC`.
 - **Printing:** overprinting (`SPACEA(0)`), `DATE`/`TIME`/`USER`/`SYSNAME` fields, `EDTWRD`, edit codes outside the supported set, barcodes.
 - **The JS and Go ports** have none of the rest of the Python runtime (free-form, includes, calls, printing, arrays, data structures, procedures). See the root README's "Status by language".

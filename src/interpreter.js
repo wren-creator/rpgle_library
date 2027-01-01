@@ -14,9 +14,9 @@
  * Supported opcode subset (see docs/LANGUAGE.md for the full RPGLE
  * subset this library implements, and what's explicitly out of
  * scope): EVAL, IF/ELSE/ENDIF, DOW/ENDDO, LEAVE, SELECT/WHEN/OTHER/
- * ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, RETURN. Expression
- * evaluation (arithmetic, comparisons, %TRIM/%LEN/%SUBST) lives in
- * expr.js.
+ * ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, ADD/SUB/MULT, Z-ADD,
+ * MOVE/MOVEL, SETON/SETOF, DSPLY, RETURN. Expression evaluation
+ * (arithmetic, comparisons, %TRIM/%LEN/%SUBST) lives in expr.js.
  *
  * DIV/MVR (not EVAL-expression division) is the classic RPG idiom for
  * modulo: RPG has no %REM until well past V4R3, and relying on
@@ -211,6 +211,30 @@ function compile(statements) {
         instrs.push({ op: 'MVR', result: stmt.result });
         break;
 
+      case 'ADD':
+      case 'SUB':
+      case 'MULT':
+        instrs.push({ op: stmt.op, factor1: stmt.factor1, factor2: stmt.factor2, result: stmt.result });
+        break;
+
+      case 'Z-ADD':
+        instrs.push({ op: 'Z-ADD', factor2: stmt.factor2, result: stmt.result });
+        break;
+
+      case 'MOVE':
+      case 'MOVEL':
+        instrs.push({ op: stmt.op, factor2: stmt.factor2, result: stmt.result });
+        break;
+
+      case 'SETON':
+      case 'SETOF':
+        instrs.push({ op: stmt.op, indHi: stmt.indHi, indLo: stmt.indLo, indEq: stmt.indEq });
+        break;
+
+      case 'DSPLY':
+        instrs.push({ op: 'DSPLY', factor2: stmt.factor2, result: stmt.result });
+        break;
+
       case 'RETURN':
         instrs.push({ op: 'RETURN' });
         break;
@@ -267,6 +291,24 @@ function readValue(vars, name) {
   return vars[key].value;
 }
 
+// DSPLY's factor2: a quoted literal, a bare numeric literal, or a field
+// (character or numeric) to show. A field is rendered the way %CHAR would
+// show it (no leading zero before the decimal point, no zero/blank padding
+// to the field's declared width) rather than the way a DDS screen field is,
+// since a program message is free text on a line, not a fixed-width screen
+// position.
+function dsplyText(vars, operand, ctx) {
+  if (!operand) return '';
+  const op = operand.trim();
+  if (op.startsWith("'") && op.endsWith("'") && op.length >= 2) return op.slice(1, -1);
+  if (/^-?\d+(\.\d+)?$/.test(op)) return op;
+  const key = op.toLowerCase();
+  if (!(key in vars)) throw new Error(`Unknown RPG variable: ${operand}`);
+  const v = vars[key];
+  if (v.type === 'A') return asString(v.value);
+  return evalExpr(`%CHAR(${op})`, ctx);
+}
+
 function assign(vars, indicators, lvalue, rvalue) {
   const indM = /^\*IN(\d\d)$/i.exec(lvalue);
   if (indM) { indicators[indM[1]] = truthy(rvalue); return; }
@@ -289,6 +331,85 @@ function assign(vars, indicators, lvalue, rvalue) {
     }
     v.value = n.quantize(v.dec || 0, 'down');
   }
+}
+
+// A Dec's unsigned digit string at `decimals` decimal places, zero-padded
+// (or, if somehow longer, trimmed from the left) to exactly `length`
+// digits -- the decimal point isn't part of it, since MOVE/MOVEL shifts
+// digit positions, not decimal-aligned magnitudes.
+function digitString(dec, length, decimals) {
+  const s = dec.abs().quantize(decimals, 'down').magnitude.toString().padStart(length, '0');
+  return s.length > length ? s.slice(-length) : s;
+}
+
+// factor 2 of a MOVE/MOVEL targeting a character result, as the raw
+// characters that move: a quoted literal's contents, a character
+// variable's current (already fixed-width) value, or -- for a numeric
+// literal or variable -- its digit string, sign and decimal point
+// dropped the same way a numeric result's factor 2 is read.
+function moveTextOperand(vars, operand) {
+  const op = operand.trim();
+  if (op.startsWith("'") && op.endsWith("'") && op.length >= 2) return op.slice(1, -1);
+  const key = op.toLowerCase();
+  if (key in vars) {
+    const v = vars[key];
+    if (v.type === 'A') return asString(v.value);
+    return moveNumericOperand(vars, operand)[0];
+  }
+  if (/^-?\d+(\.\d+)?$/.test(op)) return op.replace('-', '').replace('.', '');
+  throw new Error(`Unknown RPG variable: ${operand}`);
+}
+
+// factor 2 of a MOVE/MOVEL targeting a numeric result: its unsigned
+// digit string and whether it's negative. A quoted literal or character
+// variable supplies its characters directly, digit or not.
+function moveNumericOperand(vars, operand) {
+  const op = operand.trim();
+  if (op.startsWith("'") && op.endsWith("'") && op.length >= 2) return [op.slice(1, -1), false];
+  if (/^-?\d+(\.\d+)?$/.test(op)) {
+    return [op.replace('-', '').replace('.', ''), op.startsWith('-')];
+  }
+  const key = op.toLowerCase();
+  if (!(key in vars)) throw new Error(`Unknown RPG variable: ${operand}`);
+  const v = vars[key];
+  if (v.type === 'A') return [asString(v.value), false];
+  return [digitString(v.value, v.length, v.dec || 0), v.value.isNegative()];
+}
+
+// Classic fixed-column MOVE (left=false) / MOVEL (left=true): factor 2's
+// characters, or for a numeric result its unsigned digit string,
+// overwrite as many of the result field's positions as factor 2 has --
+// left-adjusted for MOVEL, right-adjusted for MOVE. Positions factor 2
+// doesn't reach keep the result's own prior content: neither opcode
+// blank- or zero-fills. A numeric result's sign changes only when the
+// move replaces every one of its digit positions (factor 2 has at least
+// as many digits as the result); otherwise the result keeps whatever
+// sign it already had.
+function move(vars, factor2, result, left) {
+  const key = result.trim().toLowerCase();
+  const v = vars[key];
+  if (!v) throw new Error(`Unknown RPG variable on assignment: ${result}`);
+
+  if (v.type === 'A') {
+    const width = v.length;
+    const old = asString(v.value).padEnd(width, ' ').slice(0, width);
+    const src = moveTextOperand(vars, factor2);
+    const n = Math.min(src.length, width);
+    v.value = left ? src.slice(0, n) + old.slice(n, width) : old.slice(0, width - n) + src.slice(src.length - n);
+    return;
+  }
+
+  const oldDigits = digitString(v.value, v.length, v.dec || 0);
+  const [srcDigits, srcNegative] = moveNumericOperand(vars, factor2);
+  const n = Math.min(srcDigits.length, v.length);
+  const wholeField = srcDigits.length >= v.length;
+  const newDigits = left
+    ? srcDigits.slice(0, n) + oldDigits.slice(n, v.length)
+    : oldDigits.slice(0, v.length - n) + srcDigits.slice(srcDigits.length - n);
+
+  const magnitude = BigInt(newDigits || '0');
+  const negative = wholeField ? srcNegative : v.value.isNegative();
+  v.value = new Dec(negative && magnitude !== 0n, magnitude, v.dec || 0);
 }
 
 // Display text for a field. Numeric fields are zero-filled to their length.
@@ -442,6 +563,60 @@ function* runProgram(rpgAst, ddsFormats, options = {}) {
         assign(vars, indicators, instr.result, lastDiv.remainder);
         pc++;
         break;
+
+      case 'ADD':
+      case 'SUB':
+      case 'MULT': {
+        // A blank factor1 means "accumulate into the result field"
+        // (classic RPG: RESULT = RESULT +/-/* FACTOR2).
+        const f1 = instr.factor1
+          ? (/^-?\d+(\.\d+)?$/.test(instr.factor1) ? Dec.fromText(instr.factor1) : readValue(vars, instr.factor1))
+          : readValue(vars, instr.result);
+        const f2 = /^-?\d+(\.\d+)?$/.test(instr.factor2) ? Dec.fromText(instr.factor2) : readValue(vars, instr.factor2);
+        const value = instr.op === 'ADD' ? f1.add(f2) : instr.op === 'SUB' ? f1.sub(f2) : f1.mul(f2);
+        assign(vars, indicators, instr.result, value);
+        pc++;
+        break;
+      }
+
+      case 'Z-ADD': {
+        const f2 = /^-?\d+(\.\d+)?$/.test(instr.factor2) ? Dec.fromText(instr.factor2) : readValue(vars, instr.factor2);
+        assign(vars, indicators, instr.result, f2);
+        pc++;
+        break;
+      }
+
+      case 'MOVE':
+      case 'MOVEL':
+        move(vars, instr.factor2, instr.result, instr.op === 'MOVEL');
+        pc++;
+        break;
+
+      case 'SETON':
+      case 'SETOF': {
+        const on = instr.op === 'SETON';
+        for (const ind of [instr.indHi, instr.indLo, instr.indEq]) {
+          if (!ind) continue;
+          if (/^LR$/i.test(ind)) indicators.LR = on;
+          else indicators[ind] = on;
+        }
+        pc++;
+        break;
+      }
+
+      case 'DSPLY': {
+        const text = dsplyText(vars, instr.factor2, ctx);
+        const resultKey = instr.result ? instr.result.trim().toLowerCase() : null;
+        const length = resultKey ? vars[resultKey].length : null;
+        const resume = (yield { message: text, responseField: instr.result, length }) || {};
+        if (instr.result && resume.values && instr.result in resume.values) {
+          let typed = resume.values[instr.result];
+          if (vars[resultKey].type === 'N' && String(typed).trim() === '') typed = '0';
+          assign(vars, indicators, instr.result, typed);
+        }
+        pc++;
+        break;
+      }
 
       case 'EXFMT': {
         // RPG is case-insensitive: EXFMT main finds the format DDS calls MAIN.

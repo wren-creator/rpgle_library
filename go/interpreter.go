@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"regexp"
 	"sort"
 	"strings"
@@ -23,7 +24,8 @@ import (
 // Supported opcode subset (see docs/LANGUAGE.md for the full RPGLE
 // subset this library implements, and what's explicitly out of
 // scope): EVAL, IF/ELSE/ENDIF, DOW/ENDDO, LEAVE, SELECT/WHEN/OTHER/
-// ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, RETURN.
+// ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, ADD/SUB/MULT, Z-ADD,
+// MOVE/MOVEL, SETON/SETOF, DSPLY, RETURN.
 
 // Var is one program variable's current type/length/value.
 type Var struct {
@@ -338,6 +340,21 @@ func Compile(statements []Statement) (*Compiled, error) {
 		case "MVR":
 			instrs = append(instrs, instr{Op: "MVR", Result: stmt.Result})
 
+		case "ADD", "SUB", "MULT":
+			instrs = append(instrs, instr{Op: stmt.Op, Factor1: stmt.Factor1, Factor2: stmt.Factor2, Result: stmt.Result})
+
+		case "Z-ADD":
+			instrs = append(instrs, instr{Op: "Z-ADD", Factor2: stmt.Factor2, Result: stmt.Result})
+
+		case "MOVE", "MOVEL":
+			instrs = append(instrs, instr{Op: stmt.Op, Factor2: stmt.Factor2, Result: stmt.Result})
+
+		case "SETON", "SETOF":
+			instrs = append(instrs, instr{Op: stmt.Op, IndHi: stmt.IndHi, IndLo: stmt.IndLo, IndEq: stmt.IndEq})
+
+		case "DSPLY":
+			instrs = append(instrs, instr{Op: "DSPLY", Factor2: stmt.Factor2, Result: stmt.Result})
+
 		case "RETURN":
 			instrs = append(instrs, instr{Op: "RETURN"})
 
@@ -390,6 +407,38 @@ func readValue(vars map[string]*Var, name string) (Value, error) {
 	return v.Value, nil
 }
 
+// dsplyText reads DSPLY's factor2: a quoted literal, a bare numeric
+// literal, or a field (character or numeric) to show. A field is
+// rendered the way %CHAR would show it (no leading zero before the
+// decimal point, no zero/blank padding to the field's declared width)
+// rather than the way a DDS screen field is, since a program message is
+// free text on a line, not a fixed-width screen position.
+func dsplyText(vars map[string]*Var, operand string, ctx *Context) (string, error) {
+	if operand == "" {
+		return "", nil
+	}
+	op := strings.TrimSpace(operand)
+	if strings.HasPrefix(op, "'") && strings.HasSuffix(op, "'") && len(op) >= 2 {
+		return op[1 : len(op)-1], nil
+	}
+	if numLitRe.MatchString(op) {
+		return op, nil
+	}
+	key := strings.ToLower(op)
+	v, ok := vars[key]
+	if !ok {
+		return "", fmt.Errorf("unknown RPG variable: %s", operand)
+	}
+	if v.Type == 'A' {
+		return v.Value.text()
+	}
+	result, err := EvalExpr(fmt.Sprintf("%%CHAR(%s)", op), ctx)
+	if err != nil {
+		return "", err
+	}
+	return result.text()
+}
+
 // numericOperand reads a DIV/MVR factor as an exact Dec -- every numeric
 // var is one (see BuildVarsWith), so DIV's quotient and MVR's remainder
 // stay exact too, not a float64 approximation of them.
@@ -408,6 +457,138 @@ var (
 	assignIndRe  = regexp.MustCompile(`(?i)^\*IN(\d\d)$`)
 	assignInlrRe = regexp.MustCompile(`(?i)^\*INLR$`)
 )
+
+// decDigitString is d's unsigned digit string at decimals decimal places,
+// zero-padded (or, if somehow longer, trimmed from the left) to exactly
+// length digits -- the decimal point isn't part of it, since MOVE/MOVEL
+// shifts digit positions, not decimal-aligned magnitudes.
+func decDigitString(d Dec, length, decimals int) string {
+	s := d.Abs().Quantize(decimals, "down").Magnitude.String()
+	if len(s) < length {
+		s = strings.Repeat("0", length-len(s)) + s
+	}
+	if len(s) > length {
+		s = s[len(s)-length:]
+	}
+	return s
+}
+
+// moveTextOperand reads factor 2 of a MOVE/MOVEL targeting a character
+// result, as the raw characters that move: a quoted literal's contents, a
+// character variable's current (already fixed-width) value, or -- for a
+// numeric literal or variable -- its digit string, sign and decimal point
+// dropped the same way a numeric result's factor 2 is read.
+func moveTextOperand(vars map[string]*Var, operand string) (string, error) {
+	op := strings.TrimSpace(operand)
+	if strings.HasPrefix(op, "'") && strings.HasSuffix(op, "'") && len(op) >= 2 {
+		return op[1 : len(op)-1], nil
+	}
+	key := strings.ToLower(op)
+	if v, ok := vars[key]; ok {
+		if v.Type == 'A' {
+			return v.Value.AsString(), nil
+		}
+		digits, _, err := moveNumericOperand(vars, operand)
+		return digits, err
+	}
+	if numLitRe.MatchString(op) {
+		return strings.ReplaceAll(strings.ReplaceAll(op, "-", ""), ".", ""), nil
+	}
+	return "", fmt.Errorf("unknown RPG variable: %s", operand)
+}
+
+// moveNumericOperand reads factor 2 of a MOVE/MOVEL targeting a numeric
+// result: its unsigned digit string and whether it's negative. A quoted
+// literal or character variable supplies its characters directly, digit
+// or not.
+func moveNumericOperand(vars map[string]*Var, operand string) (string, bool, error) {
+	op := strings.TrimSpace(operand)
+	if strings.HasPrefix(op, "'") && strings.HasSuffix(op, "'") && len(op) >= 2 {
+		return op[1 : len(op)-1], false, nil
+	}
+	if numLitRe.MatchString(op) {
+		digits := strings.ReplaceAll(strings.ReplaceAll(op, "-", ""), ".", "")
+		return digits, strings.HasPrefix(op, "-"), nil
+	}
+	key := strings.ToLower(op)
+	v, ok := vars[key]
+	if !ok {
+		return "", false, fmt.Errorf("unknown RPG variable: %s", operand)
+	}
+	if v.Type == 'A' {
+		return v.Value.AsString(), false, nil
+	}
+	d, err := DecFrom(v.Value)
+	if err != nil {
+		return "", false, err
+	}
+	return decDigitString(d, v.Length, v.Dec), d.IsNegative(), nil
+}
+
+// runMove is the classic fixed-column MOVE (left=false) / MOVEL (left=true):
+// factor 2's characters, or for a numeric result its unsigned digit string,
+// overwrite as many of the result field's positions as factor 2 has --
+// left-adjusted for MOVEL, right-adjusted for MOVE. Positions factor 2
+// doesn't reach keep the result's own prior content: neither opcode
+// blank- or zero-fills. A numeric result's sign changes only when the move
+// replaces every one of its digit positions (factor 2 has at least as many
+// digits as the result); otherwise the result keeps whatever sign it
+// already had.
+func runMove(vars map[string]*Var, factor2, result string, left bool) error {
+	key := strings.ToLower(strings.TrimSpace(result))
+	v, ok := vars[key]
+	if !ok {
+		return fmt.Errorf("unknown RPG variable on assignment: %s", result)
+	}
+
+	if v.Type == 'A' {
+		width := v.Length
+		old := padEndTrunc(v.Value.AsString(), width)
+		src, err := moveTextOperand(vars, factor2)
+		if err != nil {
+			return err
+		}
+		n := min(len(src), width)
+		var newVal string
+		if left {
+			newVal = src[:n] + old[n:width]
+		} else {
+			newVal = old[:width-n] + src[len(src)-n:]
+		}
+		v.Value = StringValue(newVal)
+		return nil
+	}
+
+	oldDec, err := DecFrom(v.Value)
+	if err != nil {
+		return err
+	}
+	oldDigits := decDigitString(oldDec, v.Length, v.Dec)
+	srcDigits, srcNegative, err := moveNumericOperand(vars, factor2)
+	if err != nil {
+		return err
+	}
+
+	n := min(len(srcDigits), v.Length)
+	wholeField := len(srcDigits) >= v.Length
+	var newDigits string
+	if left {
+		newDigits = srcDigits[:n] + oldDigits[n:v.Length]
+	} else {
+		newDigits = oldDigits[:v.Length-n] + srcDigits[len(srcDigits)-n:]
+	}
+
+	magnitude := new(big.Int)
+	if _, ok := magnitude.SetString(newDigits, 10); !ok {
+		return fmt.Errorf("%q is not a number", newDigits)
+	}
+	negative := oldDec.IsNegative()
+	if wholeField {
+		negative = srcNegative
+	}
+	v.Value = DecValue(Dec{Negative: negative && magnitude.Sign() != 0, Magnitude: magnitude, Scale: v.Dec})
+	return nil
+}
 
 // toNumber reads a value as a number, reporting whether it was one.
 func toNumber(v Value) (float64, bool) {
@@ -594,6 +775,23 @@ type ScreenData struct {
 	// NumericFields names the input fields that hold numbers, so a front end
 	// can refuse letters as they are typed, as a real terminal would.
 	NumericFields []string
+	// Dsply is set instead of the fields above when this "screen" is really
+	// a DSPLY program message, not a DDS record format -- FormatName, Fields
+	// and the rest stay at their zero value. See DsplyData.
+	Dsply *DsplyData
+}
+
+// DsplyData is what Dsply, not nil, means on a ScreenData: a program
+// message, not a DDS record format, so it carries only the text to show
+// and, if the classic result column named one, a field the operator may
+// type a reply into. Resume the same way as EXFMT, through Resume.Values
+// keyed by ResponseField; leaving that key out of Values leaves the field
+// exactly as it was, the same rule EXFMT's own per-field resume loop
+// already follows.
+type DsplyData struct {
+	Message       string
+	ResponseField string
+	Length        int
 }
 
 // Resume is what the caller sends back to unblock the interpreter
@@ -798,6 +996,101 @@ func (r *Runner) execute(prog *Program, dds *DDS, opts RunOptions) {
 			if err := assign(vars, indicators, in.Result, DecValue(lastDivRemainder)); err != nil {
 				r.doneCh <- err
 				return
+			}
+			pc++
+
+		case "ADD", "SUB", "MULT":
+			// A blank factor1 means "accumulate into the result field"
+			// (classic RPG: RESULT = RESULT +/-/* FACTOR2).
+			var f1 Dec
+			var err error
+			if in.Factor1 != "" {
+				f1, err = numericOperand(vars, in.Factor1)
+			} else {
+				var v Value
+				if v, err = readValue(vars, in.Result); err == nil {
+					f1, err = DecFrom(v)
+				}
+			}
+			if err != nil {
+				r.doneCh <- err
+				return
+			}
+			f2, err := numericOperand(vars, in.Factor2)
+			if err != nil {
+				r.doneCh <- err
+				return
+			}
+			var value Dec
+			switch in.Op {
+			case "ADD":
+				value = f1.Add(f2)
+			case "SUB":
+				value = f1.Sub(f2)
+			default:
+				value = f1.Mul(f2)
+			}
+			if err := assign(vars, indicators, in.Result, DecValue(value)); err != nil {
+				r.doneCh <- err
+				return
+			}
+			pc++
+
+		case "Z-ADD":
+			f2, err := numericOperand(vars, in.Factor2)
+			if err != nil {
+				r.doneCh <- err
+				return
+			}
+			if err := assign(vars, indicators, in.Result, DecValue(f2)); err != nil {
+				r.doneCh <- err
+				return
+			}
+			pc++
+
+		case "MOVE", "MOVEL":
+			if err := runMove(vars, in.Factor2, in.Result, in.Op == "MOVEL"); err != nil {
+				r.doneCh <- err
+				return
+			}
+			pc++
+
+		case "SETON", "SETOF":
+			on := in.Op == "SETON"
+			for _, ind := range []string{in.IndHi, in.IndLo, in.IndEq} {
+				if ind == "" {
+					continue
+				}
+				if strings.EqualFold(ind, "LR") {
+					indicators["LR"] = on
+				} else {
+					indicators[ind] = on
+				}
+			}
+			pc++
+
+		case "DSPLY":
+			text, err := dsplyText(vars, in.Factor2, ctx)
+			if err != nil {
+				r.doneCh <- err
+				return
+			}
+			length := 0
+			if in.Result != "" {
+				length = vars[strings.ToLower(in.Result)].Length
+			}
+			r.screenCh <- ScreenData{Dsply: &DsplyData{Message: text, ResponseField: in.Result, Length: length}}
+			resume := <-r.resumeCh
+			if in.Result != "" && resume.Values != nil {
+				if v, ok := resume.Values[in.Result]; ok {
+					if vars[strings.ToLower(in.Result)].Type == 'N' && strings.TrimSpace(v) == "" {
+						v = "0"
+					}
+					if err := assign(vars, indicators, in.Result, StringValue(v)); err != nil {
+						r.doneCh <- err
+						return
+					}
+				}
 			}
 			pc++
 

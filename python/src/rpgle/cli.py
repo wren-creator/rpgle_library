@@ -37,7 +37,7 @@ from typing import Optional, TextIO
 from .database import Database
 from .dds import DDS, parse_dds
 from .errors import RpgleError
-from .interpreter import Resume, ScreenData, run_program
+from .interpreter import DsplyData, Resume, ScreenData, run_program
 from .loader import ProgramLoader, load_pfs
 from .pf import PhysicalFile, parse_pf
 from .rpgle import parse_rpgle
@@ -137,6 +137,24 @@ def _drive_loop(gen, stdin: TextIO, stdout: TextIO, out) -> int:
         return 0
 
     while True:
+        if isinstance(screen, DsplyData):
+            out(screen.message)
+            values: dict[str, str] = {}
+            if screen.response_field:
+                stdout.write("> ")
+                stdout.flush()
+                line = stdin.readline()
+                if line == "":
+                    out("\n(end of input)")
+                    return 0
+                values[screen.response_field] = line.rstrip("\n")
+            try:
+                screen = gen.send(Resume(key="ENTER", values=values))
+            except StopIteration:
+                out("(program ended)")
+                return 0
+            continue
+
         out(render_grid(screen))
         hint = _key_hint(screen)
         if hint:
