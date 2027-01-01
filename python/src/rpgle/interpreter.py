@@ -19,8 +19,8 @@ Supported opcode subset (see docs/LANGUAGE.md for the full RPGLE
 subset this library implements, and what's explicitly out of scope):
 EVAL, IF/ELSEIF/ELSE/ENDIF, DOW, DOU, FOR, ITER, LEAVE,
 SELECT/WHEN/OTHER/ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, RETURN,
-ADD/SUB/MULT, Z-ADD, SETON/SETOF, CALLP and procedures, CALL/PARM/PLIST
-between programs, CLEAR, SORTA,
+ADD/SUB/MULT, Z-ADD, MOVE/MOVEL, SETON/SETOF, DSPLY, CALLP and procedures,
+CALL/PARM/PLIST between programs, CLEAR, SORTA,
 and the file opcodes (CHAIN, SETLL, SETGT, READ, READE, READP, READPE,
 WRITE, UPDATE, DELETE, plus KLIST/KFLD) which live in fileops.py and
 cover DISK and PRINTER files. Expression evaluation, the built-in
@@ -467,6 +467,9 @@ def compile_program(statements) -> Compiled:
         elif op == "Z-ADD":
             instrs.append(Instr(op="Z-ADD", factor2=stmt.factor2, result=stmt.result))
 
+        elif op in ("MOVE", "MOVEL"):
+            instrs.append(Instr(op=op, factor2=stmt.factor2, result=stmt.result))
+
         elif op in ("SETON", "SETOF"):
             instrs.append(Instr(op=op, ind_hi=stmt.ind_hi, ind_lo=stmt.ind_lo, ind_eq=stmt.ind_eq))
 
@@ -594,6 +597,89 @@ def _numeric_operand(variables: dict[str, Var], operand: str) -> Any:
     if _NUM_LIT_RE.match(operand):
         return float(operand)
     return _read_value(variables, operand)
+
+
+def _move_text_operand(variables: dict[str, Var], operand: str) -> str:
+    """factor 2 of a MOVE/MOVEL targeting a character result, as the raw
+    characters that move: a quoted literal's contents, a character
+    variable's current (already fixed-width) value, or -- for a numeric
+    literal or variable -- its digit string, sign and decimal point
+    dropped the same way a numeric result's factor 2 is read."""
+    op = operand.strip()
+    if op[:1] == "'" and op[-1:] == "'" and len(op) >= 2:
+        return op[1:-1]
+    key = op.lower()
+    if key in variables:
+        v = variables[key]
+        if v.type == "A":
+            return as_string(v.value)
+        digits, _ = _move_numeric_operand(variables, operand)
+        return digits
+    if _NUM_LIT_RE.match(op):
+        return op.lstrip("-").replace(".", "")
+    raise RpgleError(f"Unknown RPG variable: {operand}")
+
+
+def _move_numeric_operand(variables: dict[str, Var], operand: str) -> tuple[str, bool]:
+    """factor 2 of a MOVE/MOVEL targeting a numeric result: its unsigned
+    digit string (the decimal point isn't part of it -- MOVE/MOVEL shifts
+    digit positions, not decimal-aligned magnitudes) and whether it's
+    negative. A quoted literal or character variable supplies its
+    characters directly, digit or not -- the same classic-RPG idiom
+    DSPLY and friends don't need, but MOVE/MOVEL's factor 2 always could."""
+    op = operand.strip()
+    if op[:1] == "'" and op[-1:] == "'" and len(op) >= 2:
+        return op[1:-1], False
+    if _NUM_LIT_RE.match(op):
+        return op.lstrip("-").replace(".", ""), op.startswith("-")
+    key = op.lower()
+    if key not in variables:
+        raise RpgleError(f"Unknown RPG variable: {operand}")
+    v = variables[key]
+    if v.type == "A":
+        return as_string(v.value), False
+    value = as_decimal(v.value)
+    digits = str(int(abs(value) * (10**v.dec))).zfill(v.length)[-v.length :]
+    return digits, value < 0
+
+
+def _move(variables: dict[str, Var], factor2: str, result: str, left: bool) -> None:
+    """Classic fixed-column MOVE (`left=False`) / MOVEL (`left=True`):
+    factor 2's characters, or for a numeric result its unsigned digit
+    string, overwrite as many of the result field's positions as factor
+    2 has -- left-adjusted for MOVEL, right-adjusted for MOVE. Positions
+    factor 2 doesn't reach keep the result's own prior content: neither
+    opcode blank- or zero-fills. A numeric result's sign changes only
+    when the move replaces every one of its digit positions (factor 2
+    has at least as many digits as the result); otherwise the result
+    keeps whatever sign it already had.
+    """
+    key = result.strip().lower()
+    v = variables.get(key)
+    if v is None:
+        raise RpgleError(f"Unknown RPG variable on assignment: {result}")
+
+    if v.type == "A":
+        width = v.length
+        old = pad_end_trunc(as_string(v.value), width)
+        src = _move_text_operand(variables, factor2)
+        n = min(len(src), width)
+        new = src[:n] + old[n:width] if left else old[: width - n] + src[len(src) - n :]
+        v.value = new[: v.length] if v.kind == "varchar" else new
+        return
+
+    old_value = as_decimal(v.value)
+    old_digits = str(int(abs(old_value) * (10**v.dec))).zfill(v.length)[-v.length :]
+    src_digits, src_negative = _move_numeric_operand(variables, factor2)
+
+    n = min(len(src_digits), v.length)
+    whole_field = len(src_digits) >= v.length
+    new_digits = src_digits[:n] + old_digits[n : v.length] if left else old_digits[: v.length - n] + src_digits[len(src_digits) - n :]
+
+    magnitude = Decimal(new_digits).scaleb(-v.dec)
+    negative = src_negative if whole_field else old_value < 0
+    result_value = -magnitude if negative and magnitude != 0 else magnitude
+    v.value = float(result_value) if v.kind in ("bin", "float") else _quantize(result_value, v.dec)
 
 
 def _dsply_text(variables: dict[str, Var], operand: Optional[str], ctx: Context) -> str:
@@ -1413,6 +1499,10 @@ class _Runtime:
 
             elif op == "Z-ADD":
                 _assign(variables, indicators, instr.result, _numeric_operand(variables, instr.factor2))
+                pc += 1
+
+            elif op in ("MOVE", "MOVEL"):
+                _move(variables, instr.factor2, instr.result, left=(op == "MOVEL"))
                 pc += 1
 
             elif op in ("SETON", "SETOF"):

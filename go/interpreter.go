@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"regexp"
 	"sort"
 	"strings"
@@ -24,7 +25,7 @@ import (
 // subset this library implements, and what's explicitly out of
 // scope): EVAL, IF/ELSE/ENDIF, DOW/ENDDO, LEAVE, SELECT/WHEN/OTHER/
 // ENDSL, EXSR/BEGSR/ENDSR, EXFMT, DIV/MVR, ADD/SUB/MULT, Z-ADD,
-// SETON/SETOF, DSPLY, RETURN.
+// MOVE/MOVEL, SETON/SETOF, DSPLY, RETURN.
 
 // Var is one program variable's current type/length/value.
 type Var struct {
@@ -345,6 +346,9 @@ func Compile(statements []Statement) (*Compiled, error) {
 		case "Z-ADD":
 			instrs = append(instrs, instr{Op: "Z-ADD", Factor2: stmt.Factor2, Result: stmt.Result})
 
+		case "MOVE", "MOVEL":
+			instrs = append(instrs, instr{Op: stmt.Op, Factor2: stmt.Factor2, Result: stmt.Result})
+
 		case "SETON", "SETOF":
 			instrs = append(instrs, instr{Op: stmt.Op, IndHi: stmt.IndHi, IndLo: stmt.IndLo, IndEq: stmt.IndEq})
 
@@ -453,6 +457,138 @@ var (
 	assignIndRe  = regexp.MustCompile(`(?i)^\*IN(\d\d)$`)
 	assignInlrRe = regexp.MustCompile(`(?i)^\*INLR$`)
 )
+
+// decDigitString is d's unsigned digit string at decimals decimal places,
+// zero-padded (or, if somehow longer, trimmed from the left) to exactly
+// length digits -- the decimal point isn't part of it, since MOVE/MOVEL
+// shifts digit positions, not decimal-aligned magnitudes.
+func decDigitString(d Dec, length, decimals int) string {
+	s := d.Abs().Quantize(decimals, "down").Magnitude.String()
+	if len(s) < length {
+		s = strings.Repeat("0", length-len(s)) + s
+	}
+	if len(s) > length {
+		s = s[len(s)-length:]
+	}
+	return s
+}
+
+// moveTextOperand reads factor 2 of a MOVE/MOVEL targeting a character
+// result, as the raw characters that move: a quoted literal's contents, a
+// character variable's current (already fixed-width) value, or -- for a
+// numeric literal or variable -- its digit string, sign and decimal point
+// dropped the same way a numeric result's factor 2 is read.
+func moveTextOperand(vars map[string]*Var, operand string) (string, error) {
+	op := strings.TrimSpace(operand)
+	if strings.HasPrefix(op, "'") && strings.HasSuffix(op, "'") && len(op) >= 2 {
+		return op[1 : len(op)-1], nil
+	}
+	key := strings.ToLower(op)
+	if v, ok := vars[key]; ok {
+		if v.Type == 'A' {
+			return v.Value.AsString(), nil
+		}
+		digits, _, err := moveNumericOperand(vars, operand)
+		return digits, err
+	}
+	if numLitRe.MatchString(op) {
+		return strings.ReplaceAll(strings.ReplaceAll(op, "-", ""), ".", ""), nil
+	}
+	return "", fmt.Errorf("unknown RPG variable: %s", operand)
+}
+
+// moveNumericOperand reads factor 2 of a MOVE/MOVEL targeting a numeric
+// result: its unsigned digit string and whether it's negative. A quoted
+// literal or character variable supplies its characters directly, digit
+// or not.
+func moveNumericOperand(vars map[string]*Var, operand string) (string, bool, error) {
+	op := strings.TrimSpace(operand)
+	if strings.HasPrefix(op, "'") && strings.HasSuffix(op, "'") && len(op) >= 2 {
+		return op[1 : len(op)-1], false, nil
+	}
+	if numLitRe.MatchString(op) {
+		digits := strings.ReplaceAll(strings.ReplaceAll(op, "-", ""), ".", "")
+		return digits, strings.HasPrefix(op, "-"), nil
+	}
+	key := strings.ToLower(op)
+	v, ok := vars[key]
+	if !ok {
+		return "", false, fmt.Errorf("unknown RPG variable: %s", operand)
+	}
+	if v.Type == 'A' {
+		return v.Value.AsString(), false, nil
+	}
+	d, err := DecFrom(v.Value)
+	if err != nil {
+		return "", false, err
+	}
+	return decDigitString(d, v.Length, v.Dec), d.IsNegative(), nil
+}
+
+// runMove is the classic fixed-column MOVE (left=false) / MOVEL (left=true):
+// factor 2's characters, or for a numeric result its unsigned digit string,
+// overwrite as many of the result field's positions as factor 2 has --
+// left-adjusted for MOVEL, right-adjusted for MOVE. Positions factor 2
+// doesn't reach keep the result's own prior content: neither opcode
+// blank- or zero-fills. A numeric result's sign changes only when the move
+// replaces every one of its digit positions (factor 2 has at least as many
+// digits as the result); otherwise the result keeps whatever sign it
+// already had.
+func runMove(vars map[string]*Var, factor2, result string, left bool) error {
+	key := strings.ToLower(strings.TrimSpace(result))
+	v, ok := vars[key]
+	if !ok {
+		return fmt.Errorf("unknown RPG variable on assignment: %s", result)
+	}
+
+	if v.Type == 'A' {
+		width := v.Length
+		old := padEndTrunc(v.Value.AsString(), width)
+		src, err := moveTextOperand(vars, factor2)
+		if err != nil {
+			return err
+		}
+		n := min(len(src), width)
+		var newVal string
+		if left {
+			newVal = src[:n] + old[n:width]
+		} else {
+			newVal = old[:width-n] + src[len(src)-n:]
+		}
+		v.Value = StringValue(newVal)
+		return nil
+	}
+
+	oldDec, err := DecFrom(v.Value)
+	if err != nil {
+		return err
+	}
+	oldDigits := decDigitString(oldDec, v.Length, v.Dec)
+	srcDigits, srcNegative, err := moveNumericOperand(vars, factor2)
+	if err != nil {
+		return err
+	}
+
+	n := min(len(srcDigits), v.Length)
+	wholeField := len(srcDigits) >= v.Length
+	var newDigits string
+	if left {
+		newDigits = srcDigits[:n] + oldDigits[n:v.Length]
+	} else {
+		newDigits = oldDigits[:v.Length-n] + srcDigits[len(srcDigits)-n:]
+	}
+
+	magnitude := new(big.Int)
+	if _, ok := magnitude.SetString(newDigits, 10); !ok {
+		return fmt.Errorf("%q is not a number", newDigits)
+	}
+	negative := oldDec.IsNegative()
+	if wholeField {
+		negative = srcNegative
+	}
+	v.Value = DecValue(Dec{Negative: negative && magnitude.Sign() != 0, Magnitude: magnitude, Scale: v.Dec})
+	return nil
+}
 
 // toNumber reads a value as a number, reporting whether it was one.
 func toNumber(v Value) (float64, bool) {
@@ -907,6 +1043,13 @@ func (r *Runner) execute(prog *Program, dds *DDS, opts RunOptions) {
 				return
 			}
 			if err := assign(vars, indicators, in.Result, DecValue(f2)); err != nil {
+				r.doneCh <- err
+				return
+			}
+			pc++
+
+		case "MOVE", "MOVEL":
+			if err := runMove(vars, in.Factor2, in.Result, in.Op == "MOVEL"); err != nil {
 				r.doneCh <- err
 				return
 			}
